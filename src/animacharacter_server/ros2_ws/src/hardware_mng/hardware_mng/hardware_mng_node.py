@@ -46,19 +46,17 @@ class HardwareManagerNode(LifecycleNode):
 
     def __init__(self) -> None:
         super().__init__('hardware_manager')
-        self.declare_parameter(
-            'controller_paths', Parameter.Type.STRING_ARRAY
-        )
+        self.declare_parameter('controller_paths', Parameter.Type.STRING_ARRAY)
         self.declare_parameter('plugin_dirs', Parameter.Type.STRING_ARRAY)
         self.declare_parameter('strict_mode', False)
         self.declare_parameter('controller_operation_timeout', 10.0)
 
-        controller_paths = list(self.get_parameter('controller_paths').value)
-        plugin_dirs = list(self.get_parameter('plugin_dirs').value)
-        strict_mode = self.get_parameter('strict_mode').value
+        controller_paths = list[str](self.get_parameter('controller_paths').value)
+        plugin_dirs = list[str](self.get_parameter('plugin_dirs').value)
+        strict_mode = self.get_parameter('strict_mode').get_parameter_value().bool_value
         operation_timeout = self.get_parameter(
             'controller_operation_timeout'
-        ).value
+        ).get_parameter_value().double_value
         if operation_timeout < 0:
             raise ValueError('controller_operation_timeout cannot be negative')
 

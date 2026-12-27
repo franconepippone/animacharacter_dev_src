@@ -1,95 +1,87 @@
 from __future__ import annotations
 
+import json
 import math
-from dataclasses import dataclass
-from enum import Enum
-from typing import Any
+from dataclasses import dataclass, field
+from enum import IntEnum
+from typing import TypeAlias
 
 
-class Level:
+JsonScalar: TypeAlias = str | int | float | bool | None
+JsonValue: TypeAlias = JsonScalar | list['JsonValue'] | dict[str, 'JsonValue']
+JsonDict: TypeAlias = dict[str, JsonValue]
+
+
+class Level(IntEnum):
+    """Severity levels for system alerts."""
+
     INFO = 0
     WARN = 1
     ERR = 2
     FATAL = 3
 
 
-class AlertActionType(str, Enum):
-    """Either "raise" or "clear" an alert."""
+class AlertAction(IntEnum):
+    """Actions requested over the ROS 2 alert topic."""
 
-    RAISE = "raise"
-    CLEAR = "clear"
+    RAISE = 1
+    UPDATE = 2
+    CLEAR = 3
+
+
+class Event(IntEnum):
+    """Events delivered to AlertListener callbacks."""
+
+    RAISE = 1
+    UPDATE = 2
+    CLEAR = 3
+    EXPIRED = 4
 
 
 @dataclass(frozen=True, slots=True)
 class Alert:
-    """Simple Python representation of a system alert.
+    """Immutable description of one system alert.
 
-    This dataclass is the application-level payload used by clients and the
-    server. It is converted to and from the ROS message type when crossing the
-    IPC boundary.
+    ``id`` identifies the alert across publishers and listeners. ``ttl`` is
+    measured in seconds; ``-1`` means it never expires and ``0`` means it is
+    delivered once and expires immediately. ``meta`` is a normal Python
+    dictionary whose values use JSON-compatible types.
     """
-    level: int
-    src: str
-    code: int
-    ttl: float = math.inf
-    subcode: int = -1
-    brief: str = ""
-    description: str = ""
 
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "level": self.level,
-            "src": self.src,
-            "code": self.code,
-            "ttl": self.ttl,
-            "subcode": self.subcode,
-            "brief": self.brief,
-            "description": self.description,
-        }
+    id: str  # noqa: A003
+    level: Level | int = Level.INFO
+    ttl: float = -1.0
+    msg: str = ''
+    meta: JsonDict = field(default_factory=dict)
 
-    @classmethod
-    def from_dict(cls, payload: dict[str, object]) -> "Alert":
-        def _coerce_int(key: str, default: int) -> int:
-            value = payload.get(key, default)
-            if isinstance(value, bool):
-                return int(value)
-            if isinstance(value, int):
-                return value
-            if isinstance(value, float):
-                return int(value)
-            if isinstance(value, str):
-                return int(value)
-            return default
-
-        def _coerce_float(key: str, default: float) -> float:
-            value = payload.get(key, default)
-            if isinstance(value, bool):
-                return float(value)
-            if isinstance(value, (int, float)):
-                return float(value)
-            if isinstance(value, str):
-                return float(value)
-            return default
-
-        return cls(
-            level=_coerce_int("level", Level.INFO),
-            src=str(payload.get("src", "")),
-            code=_coerce_int("code", -1),
-            ttl=_coerce_float("ttl", math.inf),
-            subcode=_coerce_int("subcode", -1),
-            brief=str(payload.get("brief", "")),
-            description=str(payload.get("description", "")),
-        )
-
-
-def empty_alert() -> Alert:
-    """Creates a default empty alert."""
-    return Alert(
-        level=Level.INFO,
-        src="",
-        code=0,
-        ttl=math.inf,
-        subcode=0,
-        brief="empty alert",
-        description="",
-    )
+    def __post_init__(self) -> None:
+        """Validate and normalize user supplied alert fields."""
+        if not isinstance(self.id, str) or not self.id:
+            raise ValueError('Alert id must be a non-empty string')
+        if not isinstance(self.level, (Level, int)):
+            raise TypeError('Alert level must be a Level')
+        try:
+            level = Level(self.level)
+        except ValueError as exc:
+            raise ValueError('Alert level must be INFO, WARN, ERR, or FATAL') from exc
+        object.__setattr__(self, 'level', level)
+        if not isinstance(self.ttl, (int, float)) or isinstance(self.ttl, bool):
+            raise TypeError('Alert ttl must be a number')
+        ttl = float(self.ttl)
+        if math.isnan(ttl) or ttl < -1.0:
+            raise ValueError('Alert ttl must be -1, zero, or a positive number')
+        object.__setattr__(self, 'ttl', ttl)
+        if not isinstance(self.msg, str):
+            raise TypeError('Alert msg must be a string')
+        if not isinstance(self.meta, dict):
+            raise TypeError('Alert meta must be a dictionary')
+        try:
+            serialized = json.dumps(self.meta, allow_nan=False)
+            metadata = json.loads(serialized)
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError('Alert meta must contain only JSON-compatible values') from exc
+        if not isinstance(metadata, dict):
+            raise ValueError('Alert meta must deserialize to a dictionary')
+        # Keep the stored dictionary independent from the caller's dictionary.
+        # This prevents later caller changes from silently changing a raised alert.
+        object.__setattr__(self, 'meta', metadata)

@@ -3,12 +3,13 @@
 <package format="3">
   <name>system_alerts</name>
   <version>0.0.0</version>
-  <description>package containing components for the SystemAlerts system, mainly client and server</description>
+  <description>Publisher/listener API for system alerts over one ROS 2 topic</description>
   <maintainer email="test@mail.com">Americo</maintainer>
   <license>GPL-3.0</license>
 
   <depend>rclcpp</depend>
   <depend>std_msgs</depend>
+  <depend>interfaces</depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

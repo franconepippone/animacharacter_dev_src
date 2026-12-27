@@ -1,43 +1,53 @@
 from __future__ import annotations
 
-from interfaces.msg import Alert as MsgAlert
-from interfaces.msg import AlertAction
+import json
 
-from system_alerts.alert import Alert, AlertActionType, Level
+from interfaces.msg import AlertAction as RosAlertAction
 
-
-def to_ros_alert(alert: Alert) -> MsgAlert:
-    """Convert the application-level alert model into the ROS message type."""
-    ros_alert = MsgAlert()
-    ros_alert.level = int(alert.level)
-    ros_alert.src = str(alert.src)
-    ros_alert.code = int(alert.code)
-    ros_alert.ttl = float(alert.ttl)
-    ros_alert.subcode = int(alert.subcode)
-    ros_alert.brief = str(alert.brief)
-    ros_alert.description = str(alert.description)
-    return ros_alert
+from .alert import Alert, AlertAction
 
 
-def from_ros_alert(message: MsgAlert) -> Alert:
-    """Convert a ROS alert message back into the application-level alert model."""
-    return Alert(
-        level=int(message.level),
-        src=str(message.src),
-        code=int(message.code),
-        ttl=float(message.ttl),
-        subcode=int(message.subcode),
-        brief=str(message.brief),
-        description=str(message.description),
-    )
+def to_ros_message(action: AlertAction, alert: Alert) -> RosAlertAction:
+    """Convert an application action and alert to the wire message.
 
-
-def build_message(action: AlertActionType, alert: Alert) -> AlertAction:
-    message = AlertAction()
-    message.action = action.value
-    message.alert = to_ros_alert(alert)
+    The ROS message stores metadata as a JSON text string. It is serialized
+    here, so Python callers can continue to use a normal JSON-like dictionary.
+    """
+    message = RosAlertAction()
+    message.action = int(action)
+    message.id = alert.id
+    message.level = int(alert.level)
+    message.ttl = float(alert.ttl)
+    message.msg = alert.msg
+    try:
+        message.meta = json.dumps(alert.meta, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Alert meta cannot be serialized as JSON') from exc
     return message
 
-def decode_action_message(message: AlertAction) -> tuple[AlertActionType, Alert]:
-    action = AlertActionType(message.action)
-    return action, from_ros_alert(message.alert)
+
+def from_ros_message(message: RosAlertAction) -> tuple[AlertAction, Alert]:
+    """Convert the wire message back into a typed action and alert.
+
+    Invalid action values and invalid metadata raise contract exceptions
+    instead of silently accepting malformed DDS data.
+    """
+    try:
+        action = AlertAction(message.action)
+    except ValueError as exc:
+        raise ValueError(f'Unsupported alert action value: {message.action}') from exc
+    try:
+        metadata = json.loads(message.meta)
+    except json.JSONDecodeError as exc:
+        raise ValueError('ROS alert metadata is not valid JSON') from exc
+    if not isinstance(metadata, dict):
+        raise ValueError('ROS alert metadata must deserialize to a dictionary')
+    # Revalidate and normalize the dictionary through Alert.__post_init__.
+    alert = Alert(
+        id=message.id,
+        level=message.level,
+        ttl=message.ttl,
+        msg=message.msg,
+        meta=metadata,
+    )
+    return action, alert

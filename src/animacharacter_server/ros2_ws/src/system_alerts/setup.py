@@ -16,7 +16,7 @@ setup(
     zip_safe=True,
     maintainer='Americo',
     maintainer_email='test@mail.com',
-    description='package containing components for the SystemAlerts system, mainly client and server',
+    description='Publisher/listener API for system alerts over one ROS 2 topic',
     license='GPL-3.0',
     extras_require={
         'test': [
