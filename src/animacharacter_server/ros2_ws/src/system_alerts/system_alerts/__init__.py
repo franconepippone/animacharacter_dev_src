@@ -1,4 +1,5 @@
-"""Publish and listen for system alerts over one ROS 2 topic.
+"""
+Publish and listen for system alerts over one ROS 2 topic.
 
 The package does not provide client/server state authority. Each node can
 create ``AlertPublisher``, ``AlertListener``, or both. Publishers send alert

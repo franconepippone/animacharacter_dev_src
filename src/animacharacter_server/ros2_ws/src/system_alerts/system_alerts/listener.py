@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
+import time
 from typing import Callable
 
 from interfaces.msg import AlertAction as RosAlertAction
@@ -15,7 +15,8 @@ from .transport import from_ros_message
 
 @dataclass(frozen=True, slots=True)
 class AlertStatus:
-    """A listener-side snapshot of an active alert.
+    """
+    A listener-side snapshot of an active alert.
 
     ``expires_at`` uses ``time.monotonic`` and is ``None`` for alerts with an
     infinite ttl. It is diagnostic state for callers; listeners use the same
@@ -27,7 +28,8 @@ class AlertStatus:
 
 
 class AlertListener:
-    """Listen for alert actions and keep a local table of active alerts.
+    """
+    Listen for alert actions and keep a local table of active alerts.
 
     The listener subscribes to one alert topic and converts DDS actions into
     application events. Raise actions add alerts, update actions replace alert

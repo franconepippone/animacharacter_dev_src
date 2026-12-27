@@ -5,7 +5,8 @@ import pytest
 
 from rclpy.node import Node
 
-from system_alerts.alert import Alert, AlertAction, Event, Level
+from system_alerts.alert import Alert, AlertAction, Event, JsonDict, Level
+from system_alerts.dashboard_state import DashboardState
 from system_alerts.listener import AlertListener
 from system_alerts.publisher import AlertPublisher
 from system_alerts.transport import from_ros_message, to_ros_message
@@ -89,7 +90,8 @@ def test_alert_is_frozen_and_validates_contract() -> None:
     with pytest.raises(ValueError):
         Alert(id='', level=Level.INFO)
     with pytest.raises(ValueError):
-        Alert(id='bad-meta', meta={'bad': object()})  # type: ignore[reportArgumentType]
+        bad_meta = cast(JsonDict, {'bad': object()})
+        Alert(id='bad-meta', meta=bad_meta)
     with pytest.raises(ValueError):
         Alert(id='bad-ttl', ttl=-2.0)
 
@@ -207,3 +209,48 @@ def test_alert_lookup_is_registered_required_by_id() -> None:
 
     with pytest.raises(KeyError):
         publisher.raise_alert('missing')
+
+
+def test_dashboard_state_tracks_active_and_history() -> None:
+    state = DashboardState(history_limit=3)
+    alert = Alert(id='motor', level=Level.WARN, ttl=10.0, msg='hot')
+
+    state.handle_event(Event.RAISE, alert)
+    assert state.get_active()[0].alert == alert
+
+    updated = Alert(id='motor', level=Level.ERR, ttl=20.0, msg='very hot')
+    state.handle_event(Event.UPDATE, updated)
+    assert state.get_active()[0].alert == updated
+
+    state.handle_event(Event.CLEAR, updated)
+    assert state.get_active() == ()
+    assert [entry.event for entry in state.get_history()] == [
+        Event.RAISE,
+        Event.UPDATE,
+        Event.CLEAR,
+    ]
+
+
+def test_dashboard_state_removes_ttl_zero_and_expires() -> None:
+    state = DashboardState()
+    state.handle_event(Event.RAISE, Alert(id='once', ttl=0.0))
+    assert state.get_active() == ()
+
+    alert = Alert(id='short', ttl=1.0)
+    state.handle_event(Event.RAISE, alert)
+    state.handle_event(Event.EXPIRED, alert)
+    assert state.get_active() == ()
+
+
+def test_dashboard_history_is_bounded() -> None:
+    state = DashboardState(history_limit=2)
+
+    for number in range(3):
+        state.handle_event(
+            Event.RAISE,
+            Alert(id=f'alert-{number}', ttl=-1.0),
+        )
+
+    history = state.get_history()
+    assert len(history) == 2
+    assert [entry.alert.id for entry in history] == ['alert-1', 'alert-2']

@@ -8,7 +8,8 @@ from .alert import Alert, AlertAction
 
 
 def to_ros_message(action: AlertAction, alert: Alert) -> RosAlertAction:
-    """Convert an application action and alert to the wire message.
+    """
+    Convert an application action and alert to the wire message.
 
     The ROS message stores metadata as a JSON text string. It is serialized
     here, so Python callers can continue to use a normal JSON-like dictionary.
@@ -27,7 +28,8 @@ def to_ros_message(action: AlertAction, alert: Alert) -> RosAlertAction:
 
 
 def from_ros_message(message: RosAlertAction) -> tuple[AlertAction, Alert]:
-    """Convert the wire message back into a typed action and alert.
+    """
+    Convert the wire message back into a typed action and alert.
 
     Invalid action values and invalid metadata raise contract exceptions
     instead of silently accepting malformed DDS data.

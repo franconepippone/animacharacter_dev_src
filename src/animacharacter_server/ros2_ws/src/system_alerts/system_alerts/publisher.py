@@ -12,7 +12,8 @@ from .transport import to_ros_message
 
 
 class AlertPublisher:
-    """Publish alert actions over one ROS 2 topic.
+    """
+    Publish alert actions over one ROS 2 topic.
 
     A publisher keeps a small local template registry and local knowledge of
     which alerts it has raised. Nodes that publish alerts create one publisher
@@ -39,7 +40,8 @@ class AlertPublisher:
         self._last_raise: dict[str, float] = {}
 
     def register_alert(self, alert: Alert) -> None:
-        """Store an alert template under its id.
+        """
+        Store an alert template under its id.
 
         The stored template is the source of ttl, level, message, and metadata
         defaults when ``raise_alert`` later receives only that id.
@@ -92,7 +94,8 @@ class AlertPublisher:
         msg: str | None = None,
         meta: JsonDict | None = None,
     ) -> bool:
-        """Raise or update an alert.
+        """
+        Raise or update an alert.
 
         ``rate_limit`` is the minimum number of seconds between published calls
         for the same alert id. ``0`` disables limiting. Optional keyword fields
@@ -149,7 +152,8 @@ class AlertPublisher:
         msg: str | None = None,
         meta: JsonDict | None = None,
     ) -> bool:
-        """Python-friendly spelling of ``raise_alert``.
+        """
+        Python-friendly spelling of ``raise_alert``.
 
         The word ``raise`` is reserved by Python, so this method has a trailing
         underscore while retaining exactly the same behavior and arguments.

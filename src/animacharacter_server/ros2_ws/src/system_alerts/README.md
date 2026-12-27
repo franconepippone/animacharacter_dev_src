@@ -103,3 +103,30 @@ new deadline. This avoids polling and keeps expiration local to each listener.
 The package raises exceptions for invalid alert fields, unknown registered ids,
 bad rate limits, invalid callbacks, malformed ROS metadata, and unsupported
 action values. It does not silently drop invalid input or malformed messages.
+
+## Alert dashboard
+
+Start the dashboard as a ROS 2 node:
+
+```bash
+ros2 run system_alerts alert_dashboard
+```
+
+Then open `http://localhost:8080` in a browser. The node accepts these ROS
+parameters:
+
+- `topic`: alert action topic, default `/system_alerts`.
+- `host`: web server bind host, default `0.0.0.0`.
+- `port`: web server port, default `8080`.
+- `enable_publisher`: show the direct Raise/Clear debugging panel.
+- `history_limit`: maximum number of events retained, default `500`.
+
+The dashboard also has a launch file:
+
+```bash
+ros2 launch system_alerts dashboard.launch.py
+```
+
+Active alerts show their current ttl locally in the browser. Expiration events
+come from `AlertListener`; the web server does not independently publish or
+clear alerts. Multiple browser sessions read the same in-memory dashboard state.

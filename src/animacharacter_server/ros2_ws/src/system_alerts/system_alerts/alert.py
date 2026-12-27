@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import json
-import math
 from dataclasses import dataclass, field
 from enum import IntEnum
+import json
+import math
 from typing import TypeAlias
 
 
@@ -40,7 +40,8 @@ class Event(IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class Alert:
-    """Immutable description of one system alert.
+    """
+    Immutable description of one system alert.
 
     ``id`` identifies the alert across publishers and listeners. ``ttl`` is
     measured in seconds; ``-1`` means it never expires and ``0`` means it is
