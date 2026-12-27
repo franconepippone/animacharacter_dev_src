@@ -6,8 +6,9 @@ import pytest
 from rclpy.node import Node
 
 from system_alerts.alert import Alert, AlertAction, Event, JsonDict, Level
-from system_alerts.dashboard_state import DashboardState
 from system_alerts.listener import AlertListener
+from system_alerts.nodes.dashboard_app import AlertDashboardServer
+from system_alerts.nodes.dashboard_state import DashboardState
 from system_alerts.publisher import AlertPublisher
 from system_alerts.transport import from_ros_message, to_ros_message
 
@@ -209,6 +210,12 @@ def test_alert_lookup_is_registered_required_by_id() -> None:
 
     with pytest.raises(KeyError):
         publisher.raise_alert('missing')
+
+
+def test_ttl_hms_formatting() -> None:
+    assert AlertDashboardServer._format_hms(0) == '0:00:00'
+    assert AlertDashboardServer._format_hms(59) == '0:00:59'
+    assert AlertDashboardServer._format_hms(3661) == '1:01:01'
 
 
 def test_dashboard_state_tracks_active_and_history() -> None:

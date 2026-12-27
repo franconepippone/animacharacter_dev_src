@@ -1,10 +1,4 @@
-"""
-Thread-safe state shared by the alert dashboard and ROS node.
-
-The state is intentionally independent of NiceGUI. ROS callbacks update it,
-while browser pages poll it on a short timer. This keeps listener callbacks
-simple and lets multiple browser sessions see the same live state.
-"""
+"""Dashboard-only state for active alerts and recent alert events."""
 
 from __future__ import annotations
 
@@ -14,7 +8,7 @@ from datetime import datetime
 import threading
 import time
 
-from .alert import Alert, Event
+from ..alert import Alert, Event
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +17,7 @@ class ActiveAlert:
 
     alert: Alert
     received_at: datetime
+    received_at_ns: int
     expires_at_monotonic: float | None
 
 
@@ -33,6 +28,7 @@ class HistoryEntry:
     event: Event
     alert: Alert
     timestamp: datetime
+    timestamp_ns: int
 
 
 class DashboardState:
@@ -62,8 +58,11 @@ class DashboardState:
             raise TypeError('alert must be an Alert')
 
         now_wall = datetime.now()
+        now_ns = time.time_ns()
         with self._lock:
-            self._history.append(HistoryEntry(event, alert, now_wall))
+            self._history.append(
+                HistoryEntry(event, alert, now_wall, now_ns)
+            )
 
             if event in (Event.RAISE, Event.UPDATE):
                 if alert.ttl == 0.0:
@@ -77,6 +76,7 @@ class DashboardState:
                     self._active[alert.id] = ActiveAlert(
                         alert=alert,
                         received_at=now_wall,
+                        received_at_ns=now_ns,
                         expires_at_monotonic=expires_at,
                     )
             elif event in (Event.CLEAR, Event.EXPIRED):

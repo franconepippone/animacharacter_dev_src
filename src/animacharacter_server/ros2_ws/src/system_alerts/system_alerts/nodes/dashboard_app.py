@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+import os
+import platform
+import socket
 import threading
 import time
 from typing import Any
 
 from nicegui import ui
 
+from .dashboard_state import DashboardState
 from ..alert import Alert, Event, Level
-from ..dashboard_state import DashboardState
 from ..publisher import AlertPublisher
 
 
@@ -23,6 +27,7 @@ class AlertDashboardServer:
         publisher: AlertPublisher | None,
         host: str = '0.0.0.0',
         port: int = 8080,
+        ros_info: dict[str, str] | None = None,
     ) -> None:
         """Configure the dashboard and remember whether publishing is enabled."""
         if not isinstance(host, str) or not host:
@@ -35,6 +40,17 @@ class AlertDashboardServer:
         self.publisher = publisher
         self.host = host
         self.port = port
+        defaults = {
+            'ros_distro': os.environ.get('ROS_DISTRO', 'unknown'),
+            'domain_id': os.environ.get('ROS_DOMAIN_ID', '0'),
+            'node_name': 'unknown',
+            'topic': 'unknown',
+            'hostname': socket.gethostname(),
+        }
+        if ros_info:
+            defaults.update(ros_info)
+        self.ros_info = defaults
+        self._started_monotonic = time.monotonic()
         self._thread: threading.Thread | None = None
         self._started = False
 
@@ -85,7 +101,54 @@ class AlertDashboardServer:
             }
             """
         )
-        ui.label('System Alerts').classes('text-h4 q-mb-md')
+        with ui.row().classes('w-full items-center gap-3 q-mb-md'):
+            ui.label('System Alerts').classes('text-h4')
+            ui.badge(
+                f'ROS 2 {self.ros_info.get("ros_distro", "unknown")}',
+                color='#4b5563',
+                text_color='white',
+            )
+            ui.badge(
+                f'Node {self.ros_info.get("node_name", "unknown")}',
+                color='#e5e7eb',
+                text_color='#111827',
+            )
+            ui.badge(
+                f'PID {os.getpid()}',
+                color='#e5e7eb',
+                text_color='#111827',
+            )
+            ui.badge(
+                f'Domain {self.ros_info.get("domain_id", "unknown")}',
+                color='#e5e7eb',
+                text_color='#111827',
+            )
+            ui.badge(
+                f'Topic {self.ros_info.get("topic", "unknown")}',
+                color='#e5e7eb',
+                text_color='#111827',
+            )
+            uptime_label = ui.badge(
+                f'Uptime {self._format_uptime()}',
+                color='#e5e7eb',
+                text_color='#111827',
+            )
+            ui.badge(
+                f'{platform.system()} {platform.machine()}',
+                color='#e5e7eb',
+                text_color='#111827',
+            )
+            ui.badge(
+                f'Host {socket.gethostname()}',
+                color='#e5e7eb',
+                text_color='#111827',
+            )
+            ui.timer(
+                1.0,
+                lambda: uptime_label.set_text(
+                    f'Uptime {self._format_uptime()}'
+                ),
+            )
 
         active_snapshot: list[object] = []
         ttl_labels: dict[str, Any] = {}
@@ -148,37 +211,86 @@ class AlertDashboardServer:
                 alert = record.alert
                 alert_level = Level(alert.level)
                 icon, color = self._severity_icon_and_color(alert_level)
-                summary = self._collapsed_alert_text(record)
-                with ui.card().classes('w-full system-alert-card'):
+                with ui.card().classes(
+                    'w-full system-alert-card p-0 gap-0'
+                ):
                     expansion = ui.expansion(
-                        summary,
-                        icon=icon,
                         value=False,
                     ).classes('w-full')
-                    expansion.props(f'icon-color="{color}"')
-                    ttl_labels[alert.id] = expansion
+                    with expansion.add_slot('header'):
+                        with ui.row().classes(
+                            'w-full items-center no-wrap gap-3 p-2'
+                        ):
+                            ui.avatar(
+                                icon,
+                                color=color,
+                                text_color='white',
+                                size='2.25rem',
+                            )
+                            with ui.column().classes(
+                                'flex-1 min-w-0 gap-1'
+                            ):
+                                with ui.row().classes(
+                                    'items-center gap-2 min-w-0'
+                                ):
+                                    ui.badge(
+                                        alert_level.name,
+                                        color=color,
+                                        text_color=(
+                                            'black'
+                                            if alert_level == Level.WARN
+                                            else 'white'
+                                        ),
+                                    )
+                                    ui.icon('schedule').classes('text-grey')
+                                    ttl_label = ui.label(
+                                        self._ttl_text(record)
+                                    ).classes('text-grey text-caption')
+                                    ttl_labels[alert.id] = ttl_label
+                                with ui.row().classes(
+                                    'w-full items-baseline gap-3 min-w-0'
+                                ):
+                                    ui.label(alert.id).classes(
+                                        'font-bold truncate flex-none text-sm'
+                                    )
+                                    ui.label(
+                                        alert.msg
+                                    ).classes(
+                                        'flex-1 min-w-0 ml-4 truncate '
+                                        'text-black text-sm'
+                                    )
+                            meta_preview = self._meta_preview(alert.meta)
+                            ui.label(meta_preview).classes(
+                                'w-72 max-w-[28%] truncate '
+                                'text-grey text-caption'
+                            )
 
                     with expansion:
-                        ui.label(f'Message: {alert.msg}')
-                        ui.label(
-                            f'Received: {record.received_at.strftime("%Y-%m-%d %H:%M:%S")}'
-                        )
-                        ui.label(f'TTL setting: {alert.ttl}')
+                        ui.separator()
+                        copy_fields = [
+                            ('Alert ID', alert.id),
+                            ('Message', alert.msg),
+                            (
+                                'Timestamp',
+                                self._format_timestamp_ns(
+                                    record.received_at_ns
+                                ),
+                            ),
+                        ]
 
-                        if alert.meta:
-                            ui.table(
-                                columns=[
-                                    {'name': 'key', 'label': 'Key', 'field': 'key'},
-                                    {'name': 'value', 'label': 'Value', 'field': 'value'},
-                                ],
-                                rows=[
-                                    {'key': str(key), 'value': json.dumps(value)}
-                                    for key, value in alert.meta.items()
-                                ],
-                                row_key='key',
-                            ).classes('w-full')
-                        else:
-                            ui.label('Meta: {}').classes('text-grey')
+                        ui.label('Alert details').classes(
+                            'text-base font-medium mb-1'
+                        )
+                        for label, value in copy_fields:
+                            self._copyable_field(label, value)
+
+                        ui.label('Meta (JSON)').classes(
+                            'text-base font-medium mt-3 mb-1'
+                        )
+                        self._copyable_field(
+                            'Meta',
+                            alert.meta,
+                        )
 
     def _refresh_ttl_labels(self, ttl_labels: dict[str, Any]) -> None:
         """Update one-second remaining TTL text for the browser view."""
@@ -186,12 +298,12 @@ class AlertDashboardServer:
             record.alert.id: record
             for record in self.state.get_active()
         }
-        for alert_id, expansion in list(ttl_labels.items()):
+        for alert_id, ttl_label in list(ttl_labels.items()):
             record = records.get(alert_id)
             if record is None:
                 ttl_labels.pop(alert_id, None)
             else:
-                expansion.set_text(self._collapsed_alert_text(record))
+                ttl_label.set_text(self._ttl_text(record))
 
     def _refresh_history(
         self,
@@ -233,7 +345,9 @@ class AlertDashboardServer:
                 ],
                 rows=[
                     {
-                        'time': entry.timestamp.strftime('%H:%M:%S'),
+                        'time': self._format_timestamp_ns(
+                            entry.timestamp_ns
+                        ),
                         'event': entry.event.name,
                         'id': entry.alert.id,
                         'level': Level(entry.alert.level).name,
@@ -328,12 +442,12 @@ class AlertDashboardServer:
     def _severity_icon_and_color(level: Level) -> tuple[str, str]:
         """Map a severity level to an icon and Tailwind-style text color."""
         if level == Level.INFO:
-            return 'info', '#2563eb'
+            return 'info', '#94a3b8'
         if level == Level.WARN:
-            return 'warning', '#d97706'
+            return 'warning', '#eab308'
         if level == Level.ERR:
-            return 'error', '#dc2626'
-        return 'dangerous', '#db2777'
+            return 'error', '#c2410c'
+        return 'dangerous', '#991b1b'
 
     @staticmethod
     def _ttl_text(record: Any) -> str:
@@ -341,21 +455,92 @@ class AlertDashboardServer:
         if record.expires_at_monotonic is None:
             return 'TTL: Infinite'
         remaining = max(0.0, record.expires_at_monotonic - time.monotonic())
-        return f'TTL: {remaining:.1f}s'
+        return f'TTL: {AlertDashboardServer._format_hms(remaining)}'
 
     @staticmethod
-    def _collapsed_alert_text(record: Any) -> str:
-        """Format the single-line text shown in a collapsible alert card."""
-        alert = record.alert
-        meta = (
-            f'Meta: {json.dumps(alert.meta, separators=(",", ":"))}'
-            if alert.meta
-            else 'Meta: {}'
+    def _format_hms(seconds: float) -> str:
+        """Format a number of seconds as H:MM:SS."""
+        whole_seconds = max(0, int(seconds))
+        hours, remainder = divmod(whole_seconds, 3600)
+        minutes, remaining_seconds = divmod(remainder, 60)
+        return f'{hours:d}:{minutes:02d}:{remaining_seconds:02d}'
+
+    def _format_uptime(self) -> str:
+        """Format the dashboard process uptime as a short human-readable value."""
+        elapsed = max(0.0, time.monotonic() - self._started_monotonic)
+        hours, remainder = divmod(int(elapsed), 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f'{hours:d}h {minutes:02d}m {seconds:02d}s'
+        if minutes:
+            return f'{minutes:d}m {seconds:02d}s'
+        return f'{seconds:d}s'
+
+    @staticmethod
+    def _meta_preview(meta: Any) -> str:
+        """Format a compact one-line preview of alert metadata."""
+        if not meta:
+            return 'meta: {}'
+        entries = [
+            f'{key}: {json.dumps(value, ensure_ascii=False)}'
+            for key, value in meta.items()
+        ]
+        return f'meta: {" | ".join(entries)}'
+
+    @staticmethod
+    def _copyable_field(label: str, value: object) -> None:
+        """Render a field:value row that copies the complete raw value."""
+        copy_text = (
+            value
+            if isinstance(value, str)
+            else json.dumps(value, ensure_ascii=False, indent=2)
         )
-        ttl = AlertDashboardServer._ttl_text(record)
+        display_text = (
+            copy_text
+            if isinstance(copy_text, str)
+            else str(copy_text)
+        )
+
+        def copy_value() -> None:
+            try:
+                ui.clipboard.write(copy_text)
+                ui.notify(f'Copied {label}', type='positive')
+                copy_icon.set_name('check')
+                ui.timer(
+                    1.5,
+                    lambda: copy_icon.set_name('content_copy'),
+                    once=True,
+                )
+            except Exception:
+                ui.notify('Copy failed', type='negative')
+
+        with ui.row().classes(
+            'max-w-3xl w-fit items-start gap-2 mb-1 px-3 py-2 rounded '
+            'hover:bg-gray-100 cursor-pointer'
+        ) as row:
+            ui.label(f'{label}:').classes(
+                'w-28 flex-none text-grey text-sm'
+            )
+            ui.label(display_text).classes(
+                'flex-1 min-w-0 break-all text-sm'
+            )
+            copy_icon = ui.icon('content_copy', size='1rem').classes(
+                'text-grey flex-none'
+            )
+            row.tooltip('Click to copy')
+            row.on('click', copy_value)
+
+    @staticmethod
+    def _format_timestamp_ns(timestamp_ns: int) -> str:
+        """Format an epoch-nanosecond timestamp with nine fractional digits."""
+        seconds, nanoseconds = divmod(timestamp_ns, 1_000_000_000)
+        timestamp = datetime.fromtimestamp(
+            seconds,
+            tz=timezone.utc,
+        ).astimezone()
         return (
-            f'{Level(alert.level).name}'
-            f' - {alert.id} - {ttl} - Msg: {alert.msg} - {meta}'
+            timestamp.strftime('%Y-%m-%d %H:%M:%S')
+            + f'.{nanoseconds:09d}'
         )
 
     @staticmethod

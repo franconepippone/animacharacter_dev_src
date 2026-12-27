@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
+
 import rclpy
 from rclpy.node import Node
 
 from .dashboard_app import AlertDashboardServer
-from ..dashboard_state import DashboardState
+from .dashboard_state import DashboardState
 from ..listener import AlertListener
 from ..publisher import AlertPublisher
 
@@ -52,6 +54,12 @@ class AlertDashboardNode(Node):
             publisher=self.publisher,
             host=host,
             port=port,
+            ros_info={
+                'ros_distro': os.environ.get('ROS_DISTRO', 'unknown'),
+                'domain_id': os.environ.get('ROS_DOMAIN_ID', '0'),
+                'node_name': self.get_name(),
+                'topic': topic,
+            },
         )
         self.dashboard.start()
 
