@@ -320,6 +320,7 @@ class AlertDashboardServer:
                 entry.alert.level,
                 entry.alert.msg,
                 entry.alert.meta,
+                entry.alert.ttl,
             )
             for entry in entries
         )
@@ -340,6 +341,7 @@ class AlertDashboardServer:
                     {'name': 'event', 'label': 'Event', 'field': 'event', 'align': 'left'},
                     {'name': 'id', 'label': 'Alert ID', 'field': 'id', 'align': 'left'},
                     {'name': 'level', 'label': 'Level', 'field': 'level', 'align': 'left'},
+                    {'name': 'ttl', 'label': 'TTL', 'field': 'ttl', 'align': 'left'},
                     {'name': 'message', 'label': 'Message', 'field': 'message', 'align': 'left'},
                     {'name': 'meta', 'label': 'Meta', 'field': 'meta', 'align': 'left'},
                 ],
@@ -351,6 +353,7 @@ class AlertDashboardServer:
                         'event': entry.event.name,
                         'id': entry.alert.id,
                         'level': Level(entry.alert.level).name,
+                        'ttl': self._format_history_ttl(entry.alert.ttl),
                         'message': entry.alert.msg,
                         'meta': json.dumps(entry.alert.meta),
                         'event_color': self._event_color(entry.event),
@@ -465,6 +468,13 @@ class AlertDashboardServer:
         minutes, remaining_seconds = divmod(remainder, 60)
         return f'{hours:d}:{minutes:02d}:{remaining_seconds:02d}'
 
+    @staticmethod
+    def _format_history_ttl(ttl: float) -> str:
+        """Format a received alert TTL without making it live."""
+        if ttl == -1.0:
+            return 'Infinite'
+        return AlertDashboardServer._format_hms(ttl)
+
     def _format_uptime(self) -> str:
         """Format the dashboard process uptime as a short human-readable value."""
         elapsed = max(0.0, time.monotonic() - self._started_monotonic)
@@ -521,9 +531,12 @@ class AlertDashboardServer:
             ui.label(f'{label}:').classes(
                 'w-28 flex-none text-grey text-sm'
             )
-            ui.label(display_text).classes(
-                'flex-1 min-w-0 break-all text-sm'
-            )
+            value_classes = 'flex-1 min-w-0 text-sm'
+            if label == 'Meta':
+                value_classes += ' whitespace-pre-wrap break-words font-mono'
+            else:
+                value_classes += ' break-all'
+            ui.label(display_text).classes(value_classes)
             copy_icon = ui.icon('content_copy', size='1rem').classes(
                 'text-grey flex-none'
             )

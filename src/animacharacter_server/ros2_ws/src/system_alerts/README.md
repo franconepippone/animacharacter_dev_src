@@ -90,7 +90,6 @@ back to a Python dictionary in `AlertListener`.
 Alert actions are:
 
 - raise: the alert id has become active.
-- update: an already active alert's fields changed.
 - clear: the publisher explicitly requested removal.
 
 Expiration is intentionally not an ROS action. Each listener records receive

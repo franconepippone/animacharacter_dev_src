@@ -18,11 +18,12 @@ class AlertPublisher:
     A publisher keeps a small local template registry and local knowledge of
     which alerts it has raised. Nodes that publish alerts create one publisher
     and call ``register_alert`` for templates they want to address by id.
-    ``raise_alert`` sends a raise action for a new id and an update action for
-    an id that is already active. ``clear`` explicitly removes an active alert.
+    ``raise_alert`` always publishes a raise action. The listener decides whether
+    that means a new raise or an update by checking whether the id is already
+    active. ``clear`` explicitly removes an active alert.
 
     The publisher itself does not keep alert expiry state: listeners derive
-    expiry locally from the TTL in every received raise or update action.
+    expiry locally from the TTL in every received alert action.
     """
 
     def __init__(
@@ -36,7 +37,6 @@ class AlertPublisher:
         self.topic = topic
         self._publisher = node.create_publisher(RosAlertAction, topic, qos_depth)
         self._registered: dict[str, Alert] = {}
-        self._active_ids: set[str] = set()
         self._last_raise: dict[str, float] = {}
 
     def register_alert(self, alert: Alert) -> None:
@@ -133,13 +133,8 @@ class AlertPublisher:
         if last is not None and rate_limit > 0.0 and now - last < rate_limit:
             return False
 
-        action = AlertAction.UPDATE if alert_id in self._active_ids else AlertAction.RAISE
-        self._publisher.publish(to_ros_message(action, resolved))
+        self._publisher.publish(to_ros_message(AlertAction.RAISE, resolved))
         self._last_raise[alert_id] = now
-        if resolved.ttl == 0.0:
-            self._active_ids.discard(alert_id)
-        else:
-            self._active_ids.add(alert_id)
         return True
 
     def raise_(
@@ -189,4 +184,3 @@ class AlertPublisher:
             raise TypeError('alert must be an Alert or alert id string')
 
         self._publisher.publish(to_ros_message(AlertAction.CLEAR, resolved))
-        self._active_ids.discard(resolved.id)

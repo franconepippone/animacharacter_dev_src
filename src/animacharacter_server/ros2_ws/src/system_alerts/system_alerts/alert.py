@@ -25,8 +25,7 @@ class AlertAction(IntEnum):
     """Actions requested over the ROS 2 alert topic."""
 
     RAISE = 1
-    UPDATE = 2
-    CLEAR = 3
+    CLEAR = 2
 
 
 class Event(IntEnum):

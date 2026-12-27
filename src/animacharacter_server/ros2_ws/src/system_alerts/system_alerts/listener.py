@@ -32,10 +32,11 @@ class AlertListener:
     Listen for alert actions and keep a local table of active alerts.
 
     The listener subscribes to one alert topic and converts DDS actions into
-    application events. Raise actions add alerts, update actions replace alert
-    data and restart their ttl, clear actions remove them explicitly, and
-    expiration is derived locally without another ROS message. TTL zero alerts
-    produce RAISE followed by EXPIRED and are never added as active alerts.
+    application events. Every raise action is compared with the local active
+    table: a new id becomes RAISE, while an existing id becomes UPDATE. Clear
+    actions remove alerts explicitly, and expiration is derived locally without
+    another ROS message. TTL zero alerts produce RAISE or UPDATE followed by
+    EXPIRED and are never retained as active alerts.
     """
 
     def __init__(
@@ -113,12 +114,10 @@ class AlertListener:
         """Apply one message received from the ROS 2 subscription."""
         action, alert = from_ros_message(message)
         if action == AlertAction.RAISE:
-            self._active.pop(alert.id, None)
-            self._deadlines.pop(alert.id, None)
-            self._deliver(Event.RAISE, alert)
-            self._apply_lifetime(alert)
-        elif action == AlertAction.UPDATE:
-            self._deliver(Event.UPDATE, alert)
+            if alert.id in self._active:
+                self._deliver(Event.UPDATE, alert)
+            else:
+                self._deliver(Event.RAISE, alert)
             self._active.pop(alert.id, None)
             self._deadlines.pop(alert.id, None)
             self._apply_lifetime(alert)

@@ -218,6 +218,35 @@ def test_ttl_hms_formatting() -> None:
     assert AlertDashboardServer._format_hms(3661) == '1:01:01'
 
 
+def test_history_ttl_formatting() -> None:
+    assert AlertDashboardServer._format_history_ttl(-1.0) == 'Infinite'
+    assert AlertDashboardServer._format_history_ttl(0.0) == '0:00:00'
+    assert AlertDashboardServer._format_history_ttl(3661.0) == '1:01:01'
+
+
+def test_expired_alert_is_raised_again_instead_of_updated() -> None:
+    fake_node = FakeNode()
+    node = cast(Node, fake_node)
+    received: list[tuple[Event, Alert]] = []
+    listener = AlertListener(
+        node,
+        lambda event, alert: received.append((event, alert)),
+    )
+    publisher = AlertPublisher(node)
+    alert = Alert(id='restartable', ttl=0.01)
+
+    publisher.raise_alert(alert)
+    listener._deadlines['restartable'] = 0.0
+    listener._expire_due()
+    publisher.raise_alert(alert)
+
+    assert [event for event, _ in received] == [
+        Event.RAISE,
+        Event.EXPIRED,
+        Event.RAISE,
+    ]
+
+
 def test_dashboard_state_tracks_active_and_history() -> None:
     state = DashboardState(history_limit=3)
     alert = Alert(id='motor', level=Level.WARN, ttl=10.0, msg='hot')
