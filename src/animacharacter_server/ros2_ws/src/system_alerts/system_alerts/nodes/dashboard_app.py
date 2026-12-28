@@ -201,7 +201,15 @@ class AlertDashboardServer:
         ttl_labels.clear()
 
         container.clear()
-        records = self.state.get_active()
+        records = tuple(
+            sorted(
+                self.state.get_active(),
+                key=lambda record: (
+                    -int(record.alert.level),
+                    record.alert.id,
+                ),
+            )
+        )
         with container:
             if not records:
                 ui.label('No active alerts').classes('text-grey')
