@@ -44,6 +44,10 @@ class _ClientRegistry:
             f'TCP alert client connected: peer={peer}, '
             f'total_clients={len(self._clients)}'
         )
+        self._logger.info(
+            f'TCP alert client connected: peer={peer}, '
+            f'total_clients={len(self._clients)}'
+        )
 
     def discard(self, client: socket.socket) -> None:
         """Remove a client that disconnected or failed."""
@@ -55,6 +59,10 @@ class _ClientRegistry:
             peer = '<closed>'
         self._logger.debug(
             f'TCP alert client removed: peer={peer}, '
+            f'total_clients={len(self._clients)}'
+        )
+        self._logger.info(
+            f'TCP alert client disconnected: peer={peer}, '
             f'total_clients={len(self._clients)}'
         )
 
@@ -76,6 +84,9 @@ class _ClientRegistry:
             self._logger.debug(
                 'Closing TCP alert client during stop: '
                 f'peer={peer}'
+            )
+            self._logger.info(
+                f'TCP alert client disconnected during shutdown: peer={peer}'
             )
             try:
                 client.shutdown(socket.SHUT_RDWR)

@@ -197,11 +197,19 @@ class AlertDashboardServer:
                 immediate=True,
             )
         history_snapshot: list[object] = []
+        history_pagination: dict[str, object] = {
+            'rowsPerPage': 20,
+            'page': 1,
+        }
         with ui.expansion('History', icon='history', value=False).classes('w-full'):
             history_container = ui.column().classes('w-full')
             ui.timer(
                 1.0,
-                lambda: self._refresh_history(history_container, history_snapshot),
+                lambda: self._refresh_history(
+                    history_container,
+                    history_snapshot,
+                    history_pagination,
+                ),
                 immediate=True,
             )
         ui.timer(
@@ -350,6 +358,7 @@ class AlertDashboardServer:
         self,
         container: Any,
         snapshot: list[object],
+        pagination_state: dict[str, object],
     ) -> None:
         """Rebuild the history table only when history entries change."""
         entries = self.state.get_history()
@@ -405,7 +414,10 @@ class AlertDashboardServer:
                     for entry in reversed(entries)
                 ],
                 row_key='time',
-                pagination=20,
+                pagination=dict(pagination_state),
+                on_pagination_change=lambda event: pagination_state.update(
+                    event.value
+                ),
             ).classes('w-full system-alert-history')
             table.props('separator=horizontal')
             table.add_slot(
