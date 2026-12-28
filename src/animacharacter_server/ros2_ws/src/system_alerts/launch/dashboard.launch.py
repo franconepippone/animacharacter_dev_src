@@ -12,11 +12,13 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument('port', default_value='8080'),
         DeclareLaunchArgument('enable_publisher', default_value='true'),
         DeclareLaunchArgument('history_limit', default_value='500'),
+        DeclareLaunchArgument('log_level', default_value='info'),
         Node(
             package='system_alerts',
             executable='alert_dashboard',
             name='alert_dashboard',
             output='screen',
+            arguments=['--ros-args', '--log-level', LaunchConfiguration('log_level')],
             parameters=[{
                 'topic': LaunchConfiguration('topic'),
                 'host': LaunchConfiguration('host'),

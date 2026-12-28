@@ -8,8 +8,8 @@ import time
 import rclpy
 from rclpy.node import Node
 
+from .broadcasters import AlertBroadcaster, TcpAlertBroadcaster
 from ...alert import Alert, Event, Level
-from ...broadcasters import AlertBroadcaster, TcpAlertBroadcaster
 from ...listener import AlertListener
 
 
@@ -63,11 +63,17 @@ class AlertBroadcasterNode(Node):
             host=tcp_host,
             port=tcp_port,
             queue_size=tcp_queue_size,
+            logger=self.get_logger(),
         )
         self.listener = AlertListener(
             self,
             callback=self._handle_alert_event,
             topic=topic,
+        )
+        self.get_logger().debug(
+            f'Alert broadcaster node parameters: topic={topic}, '
+            f'tcp_host={tcp_host}, tcp_port={tcp_port}, '
+            f'tcp_queue_size={tcp_queue_size}'
         )
         self.broadcaster.start()
         self._stopped = False
@@ -78,8 +84,24 @@ class AlertBroadcasterNode(Node):
 
     def _handle_alert_event(self, event: Event, alert: Alert) -> None:
         """Encode one listener event and enqueue it for outbound transport."""
+        self.get_logger().debug(
+            f'Alert broadcaster listener event: event={event.name}, '
+            f'id={alert.id}, level={Level(alert.level).name}, ttl={alert.ttl}, '
+            f'msg={alert.msg}, meta={alert.meta}'
+        )
         jsonl_message = encode_alert_event(event, alert)
-        self.broadcaster.broadcast(jsonl_message)
+        try:
+            self.broadcaster.broadcast(jsonl_message)
+            self.get_logger().debug(
+                f'Alert broadcaster enqueued JSONL: event={event.name}, '
+                f'id={alert.id}, bytes={len(jsonl_message.encode("utf-8"))}'
+            )
+        except Exception as exc:
+            self.get_logger().error(
+                f'Alert broadcaster enqueue failed: event={event.name}, '
+                f'id={alert.id}, error={exc}'
+            )
+            raise
 
     def stop(self) -> None:
         """Stop listener and outbound transport once."""

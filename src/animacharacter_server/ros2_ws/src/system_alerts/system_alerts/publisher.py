@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from typing import overload
+from typing import Any, overload
 
 from interfaces.msg import AlertAction as RosAlertAction
 
@@ -9,6 +9,22 @@ from rclpy.node import Node
 
 from .alert import Alert, AlertAction, JsonDict, Level
 from .transport import to_ros_message
+
+
+class _NullPublisherLogger:
+    """Minimal logger fallback for fake nodes and unit tests."""
+
+    def debug(self, message: str) -> None:
+        pass
+
+    def info(self, message: str) -> None:
+        pass
+
+    def warning(self, message: str) -> None:
+        pass
+
+    def error(self, message: str) -> None:
+        pass
 
 
 class AlertPublisher:
@@ -31,10 +47,21 @@ class AlertPublisher:
         node: Node,
         topic: str = '/system_alerts',
         qos_depth: int = 10,
+        logger: Any = None,
     ) -> None:
         """Create a publisher for ``topic`` owned by ``node``."""
         self.node = node
         self.topic = topic
+        self._logger = logger
+        if self._logger is None:
+            self._logger = (
+                node.get_logger()
+                if hasattr(node, 'get_logger')
+                else _NullPublisherLogger()
+            )
+        self._logger.debug(
+            f'AlertPublisher initialized: topic={topic}, qos_depth={qos_depth}'
+        )
         self._publisher = node.create_publisher(RosAlertAction, topic, qos_depth)
         self._registered: dict[str, Alert] = {}
         self._last_raise: dict[str, float] = {}
@@ -49,6 +76,11 @@ class AlertPublisher:
         if not isinstance(alert, Alert):
             raise TypeError('alert must be an Alert')
         self._registered[alert.id] = alert
+        self._logger.debug(
+            f'AlertPublisher registered template: id={alert.id}, '
+            f'level={Level(alert.level).name}, ttl={alert.ttl}, '
+            f'msg={alert.msg}'
+        )
 
     def unregister_alert(self, alert_id: str) -> None:
         """Remove a registered template and reject unknown ids."""
@@ -131,8 +163,17 @@ class AlertPublisher:
         now = time.monotonic()
         last = self._last_raise.get(alert_id)
         if last is not None and rate_limit > 0.0 and now - last < rate_limit:
+            self._logger.debug(
+                f'AlertPublisher raise rate-limited: id={alert_id}, '
+                f'rate_limit={rate_limit}, elapsed={now - last:.6f}'
+            )
             return False
 
+        self._logger.debug(
+            f'AlertPublisher publishing RAISE: id={alert_id}, '
+            f'level={Level(resolved.level).name}, ttl={resolved.ttl}, '
+            f'msg={resolved.msg}, meta={resolved.meta}'
+        )
         self._publisher.publish(to_ros_message(AlertAction.RAISE, resolved))
         self._last_raise[alert_id] = now
         return True
@@ -183,4 +224,8 @@ class AlertPublisher:
         else:
             raise TypeError('alert must be an Alert or alert id string')
 
+        self._logger.debug(
+            f'AlertPublisher publishing CLEAR: id={resolved.id}, '
+            f'level={Level(resolved.level).name}, ttl={resolved.ttl}'
+        )
         self._publisher.publish(to_ros_message(AlertAction.CLEAR, resolved))

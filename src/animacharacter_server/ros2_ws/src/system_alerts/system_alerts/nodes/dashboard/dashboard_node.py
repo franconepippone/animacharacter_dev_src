@@ -38,7 +38,10 @@ class AlertDashboardNode(Node):
         enable_publisher = bool(self.get_parameter('enable_publisher').value)
         history_limit = int(self.get_parameter('history_limit').value)
 
-        self.state = DashboardState(history_limit=history_limit)
+        self.state = DashboardState(
+            history_limit=history_limit,
+            logger=self.get_logger(),
+        )
         self.listener = AlertListener(
             self,
             callback=self.state.handle_event,
@@ -60,6 +63,7 @@ class AlertDashboardNode(Node):
                 'node_name': self.get_name(),
                 'topic': topic,
             },
+            logger=self.get_logger(),
         )
         self.dashboard.start()
 

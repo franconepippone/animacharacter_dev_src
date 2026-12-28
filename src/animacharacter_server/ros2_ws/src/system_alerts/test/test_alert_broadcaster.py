@@ -7,9 +7,11 @@ import socket
 import time
 
 from system_alerts.alert import Alert, Event, Level
-from system_alerts.broadcasters import TcpAlertBroadcaster
 from system_alerts.nodes.alert_broadcaster.broadcaster_node import (
     encode_alert_event,
+)
+from system_alerts.nodes.alert_broadcaster.broadcasters import (
+    TcpAlertBroadcaster,
 )
 
 

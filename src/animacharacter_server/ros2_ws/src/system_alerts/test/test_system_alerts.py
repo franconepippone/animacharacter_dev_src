@@ -23,6 +23,9 @@ class FakeTimer:
     def cancel(self) -> None:
         self.cancelled = True
 
+    def destroy(self) -> None:
+        self.cancelled = True
+
 
 class FakePublisher:
     """In-process publisher that delivers messages to local subscriptions."""
@@ -74,6 +77,12 @@ class FakeNode:
         timer = FakeTimer(callback)
         self.timers.append(timer)
         return timer
+
+    def destroy_timer(self, timer: FakeTimer) -> bool:
+        timer.destroy()
+        if timer in self.timers:
+            self.timers.remove(timer)
+        return True
 
 
 def test_alert_is_frozen_and_validates_contract() -> None:
@@ -245,6 +254,44 @@ def test_expired_alert_is_raised_again_instead_of_updated() -> None:
         Event.EXPIRED,
         Event.RAISE,
     ]
+
+
+def test_infinite_alert_can_be_cleared_without_deadline_entry() -> None:
+    """An infinite alert has no deadline dict entry and clear must tolerate it."""
+    fake_node = FakeNode()
+    node = cast(Node, fake_node)
+    received: list[tuple[Event, Alert]] = []
+    listener = AlertListener(
+        node,
+        lambda event, alert: received.append((event, alert)),
+    )
+    publisher = AlertPublisher(node)
+    alert = Alert(id='test-alert', ttl=-1.0)
+
+    publisher.raise_alert(alert)
+    publisher.clear(alert)
+
+    assert [event for event, _ in received] == [
+        Event.RAISE,
+        Event.CLEAR,
+    ]
+    assert listener.get_alert('test-alert') is None
+
+
+def test_listener_does_not_reschedule_same_nearest_expiry() -> None:
+    """Repeated state reads must keep one timer at the nearest deadline."""
+    fake_node = FakeNode()
+    node = cast(Node, fake_node)
+    listener = AlertListener(node)
+    alert = Alert(id='same-deadline', ttl=10.0)
+
+    listener._handle_action(to_ros_message(AlertAction.RAISE, alert))
+    timer_count = len(fake_node.timers)
+
+    listener._schedule_next_expiry()
+    listener._schedule_next_expiry()
+
+    assert len(fake_node.timers) == timer_count
 
 
 def test_dashboard_state_tracks_active_and_history() -> None:

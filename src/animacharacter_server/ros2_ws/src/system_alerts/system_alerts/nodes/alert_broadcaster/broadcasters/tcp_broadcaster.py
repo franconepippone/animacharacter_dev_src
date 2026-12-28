@@ -6,26 +6,57 @@ import queue
 import socket
 import socketserver
 import threading
+from typing import Any
 
 from .base import AlertBroadcaster
+
+
+class _NullLogger:
+    """Minimal logger fallback for standalone unit tests."""
+
+    def debug(self, message: str) -> None:
+        pass
+
+    def info(self, message: str) -> None:
+        pass
+
+    def warning(self, message: str) -> None:
+        pass
+
+    def error(self, message: str) -> None:
+        pass
 
 
 class _ClientRegistry:
     """Thread-safe set of connected sockets for one TCP broadcaster."""
 
-    def __init__(self) -> None:
+    def __init__(self, logger: Any) -> None:
         self._lock = threading.Lock()
         self._clients: set[socket.socket] = set()
+        self._logger = logger
 
     def add(self, client: socket.socket) -> None:
         """Register a new connected client."""
         with self._lock:
             self._clients.add(client)
+        peer = client.getpeername()
+        self._logger.debug(
+            f'TCP alert client connected: peer={peer}, '
+            f'total_clients={len(self._clients)}'
+        )
 
     def discard(self, client: socket.socket) -> None:
         """Remove a client that disconnected or failed."""
         with self._lock:
             self._clients.discard(client)
+        try:
+            peer = client.getpeername()
+        except OSError:
+            peer = '<closed>'
+        self._logger.debug(
+            f'TCP alert client removed: peer={peer}, '
+            f'total_clients={len(self._clients)}'
+        )
 
     def snapshot(self) -> tuple[socket.socket, ...]:
         """Return a stable snapshot of registered clients."""
@@ -38,6 +69,14 @@ class _ClientRegistry:
             clients = tuple(self._clients)
             self._clients.clear()
         for client in clients:
+            try:
+                peer = client.getpeername()
+            except OSError:
+                peer = '<closed>'
+            self._logger.debug(
+                'Closing TCP alert client during stop: '
+                f'peer={peer}'
+            )
             try:
                 client.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -59,8 +98,10 @@ class _TcpServer(socketserver.ThreadingTCPServer):
         address: tuple[str, int],
         handler: type[socketserver.BaseRequestHandler],
         registry: _ClientRegistry,
+        logger: Any,
     ) -> None:
         self.registry = registry
+        self.logger = logger
         super().__init__(address, handler)
 
 
@@ -73,12 +114,15 @@ class _TcpHandler(socketserver.BaseRequestHandler):
         if not isinstance(server, _TcpServer):
             raise RuntimeError('TcpAlertBroadcaster requires _TcpServer')
         client = self.request
+        peer = client.getpeername()
+        server.logger.debug(f'TCP alert handler started: peer={peer}')
         server.registry.add(client)
         try:
             while client.recv(4096):
                 pass
         finally:
             server.registry.discard(client)
+            server.logger.debug(f'TCP alert handler stopped: peer={peer}')
 
 
 class TcpAlertBroadcaster(AlertBroadcaster):
@@ -96,6 +140,7 @@ class TcpAlertBroadcaster(AlertBroadcaster):
         host: str = '0.0.0.0',
         port: int = 9101,
         queue_size: int = 1000,
+        logger: Any = None,
     ) -> None:
         """Validate settings and create transport state."""
         if not isinstance(host, str) or not host:
@@ -112,7 +157,14 @@ class TcpAlertBroadcaster(AlertBroadcaster):
         self.host = host
         self.requested_port = port
         self.queue_size = queue_size
-        self._registry = _ClientRegistry()
+        self._logger = logger
+        if self._logger is None:
+            self._logger = _NullLogger()
+        self._logger.debug(
+            f'TCP alert broadcaster initialized: host={host}, '
+            f'port={port}, queue_size={queue_size}'
+        )
+        self._registry = _ClientRegistry(self._logger)
         self._queue: queue.Queue[str | object] = queue.Queue(
             maxsize=queue_size
         )
@@ -140,8 +192,13 @@ class TcpAlertBroadcaster(AlertBroadcaster):
                 (self.host, self.requested_port),
                 _TcpHandler,
                 self._registry,
+                self._logger,
             )
             self._started = True
+        self._logger.info(
+            f'TCP alert broadcaster listening: '
+            f'host={self.host}, port={self.port}'
+        )
 
         self._dispatcher_thread = threading.Thread(
             target=self._dispatch,
@@ -167,7 +224,15 @@ class TcpAlertBroadcaster(AlertBroadcaster):
         try:
             self._queue.put_nowait(jsonl_message)
         except queue.Full as exc:
+            self._logger.error(
+                f'TCP alert queue full: size={self.queue_size}, '
+                f'record_bytes={len(jsonl_message.encode("utf-8"))}'
+            )
             raise RuntimeError('TCP broadcaster queue is full') from exc
+        self._logger.debug(
+            f'Queued TCP alert JSONL: bytes={len(jsonl_message.encode("utf-8"))}, '
+            f'queue_size={self._queue.qsize()}'
+        )
 
     def stop(self) -> None:
         """Stop dispatching and close the server and client sockets."""
@@ -176,6 +241,10 @@ class TcpAlertBroadcaster(AlertBroadcaster):
                 return
             self._started = False
             server = self._server
+        self._logger.info(
+            f'Stopping TCP alert broadcaster: '
+            f'clients={len(self._registry.snapshot())}'
+        )
 
         self._registry.close_all()
         if server is not None:
@@ -207,10 +276,23 @@ class TcpAlertBroadcaster(AlertBroadcaster):
                 if not isinstance(item, str):
                     raise RuntimeError('TCP broadcaster queue contained a bad item')
                 payload = (item + '\n').encode('utf-8')
-                for client in self._registry.snapshot():
+                clients = self._registry.snapshot()
+                self._logger.debug(
+                    f'Dispatching TCP alert JSONL: bytes={len(payload)}, '
+                    f'clients={len(clients)}, content={item}'
+                )
+                for client in clients:
                     try:
                         client.sendall(payload)
                     except (OSError, BrokenPipeError):
+                        try:
+                            peer = client.getpeername()
+                        except OSError:
+                            peer = '<closed>'
+                        self._logger.warning(
+                            f'TCP alert send failed; removing client: '
+                            f'peer={peer}'
+                        )
                         self._registry.discard(client)
             finally:
                 self._queue.task_done()

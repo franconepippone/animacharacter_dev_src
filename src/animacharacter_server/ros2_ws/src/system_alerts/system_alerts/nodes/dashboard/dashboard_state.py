@@ -8,7 +8,9 @@ from datetime import datetime
 import threading
 import time
 
-from ...alert import Alert, Event
+from typing import Any
+
+from ...alert import Alert, Event, Level
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,7 +36,11 @@ class HistoryEntry:
 class DashboardState:
     """Own the active table and bounded history used by all dashboard browsers."""
 
-    def __init__(self, history_limit: int = 500) -> None:
+    def __init__(
+        self,
+        history_limit: int = 500,
+        logger: Any = None,
+    ) -> None:
         """
         Create empty dashboard state.
 
@@ -46,6 +52,7 @@ class DashboardState:
         if history_limit <= 0:
             raise ValueError('history_limit must be positive')
         self.history_limit = history_limit
+        self._logger = logger
         self._lock = threading.Lock()
         self._active: dict[str, ActiveAlert] = {}
         self._history: deque[HistoryEntry] = deque(maxlen=history_limit)
@@ -59,6 +66,12 @@ class DashboardState:
 
         now_wall = datetime.now()
         now_ns = time.time_ns()
+        if self._logger is not None:
+            self._logger.debug(
+                f'DashboardState received event={event.name}: id={alert.id}, '
+                f'level={Level(alert.level).name}, ttl={alert.ttl}, msg={alert.msg}, '
+                f'meta={alert.meta}, timestamp_ns={now_ns}'
+            )
         with self._lock:
             self._history.append(
                 HistoryEntry(event, alert, now_wall, now_ns)
@@ -81,6 +94,12 @@ class DashboardState:
                     )
             elif event in (Event.CLEAR, Event.EXPIRED):
                 self._active.pop(alert.id, None)
+        if self._logger is not None:
+            self._logger.debug(
+                f'DashboardState applied event={event.name}: id={alert.id}, '
+                f'history_count={len(self._history)}, '
+                f'active_count={len(self._active)}'
+            )
 
     def get_active(self) -> tuple[ActiveAlert, ...]:
         """Return active alerts as a stable snapshot."""

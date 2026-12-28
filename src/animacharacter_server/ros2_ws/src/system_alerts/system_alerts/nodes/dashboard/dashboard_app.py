@@ -18,6 +18,22 @@ from ...alert import Alert, Event, Level
 from ...publisher import AlertPublisher
 
 
+class _NullLogger:
+    """Minimal logger fallback for standalone dashboard tests."""
+
+    def debug(self, message: str) -> None:
+        pass
+
+    def info(self, message: str) -> None:
+        pass
+
+    def warning(self, message: str) -> None:
+        pass
+
+    def error(self, message: str) -> None:
+        pass
+
+
 class AlertDashboardServer:
     """Create and run the browser dashboard for an alert dashboard node."""
 
@@ -28,6 +44,7 @@ class AlertDashboardServer:
         host: str = '0.0.0.0',
         port: int = 8080,
         ros_info: dict[str, str] | None = None,
+        logger: Any = None,
     ) -> None:
         """Configure the dashboard and remember whether publishing is enabled."""
         if not isinstance(host, str) or not host:
@@ -50,6 +67,13 @@ class AlertDashboardServer:
         if ros_info:
             defaults.update(ros_info)
         self.ros_info = defaults
+        self._logger = logger
+        if self._logger is None:
+            self._logger = _NullLogger()
+        self._logger.info(
+            f'Dashboard server configured: host={host}, port={port}, '
+            f'publisher_enabled={publisher is not None}'
+        )
         self._started_monotonic = time.monotonic()
         self._thread: threading.Thread | None = None
         self._started = False
@@ -64,6 +88,10 @@ class AlertDashboardServer:
         if self._started:
             return
         self._started = True
+        self._logger.info(
+            f'Starting NiceGUI dashboard thread: host={self.host}, '
+            f'port={self.port}'
+        )
 
         @ui.page('/')
         def dashboard_page() -> None:
@@ -194,6 +222,11 @@ class AlertDashboardServer:
     ) -> None:
         """Rebuild active cards when alert fields change, otherwise preserve TTL labels."""
         signature = self.state.get_active_signature()
+        self._logger.debug(
+            f'Dashboard refreshing active alerts: '
+            f'snapshot_changed={tuple(snapshot) != signature}, '
+            f'active_count={len(signature)}'
+        )
         if tuple(snapshot) == signature:
             return
         snapshot.clear()
@@ -430,9 +463,21 @@ class AlertDashboardServer:
                     msg=msg.value or '',
                     meta=parsed_meta,
                 )
-                publisher.raise_alert(alert)
+                self._logger.debug(
+                    f'Dashboard publisher raise requested: id={alert.id}, '
+                    f'level={Level(alert.level).name}, ttl={alert.ttl}, msg={alert.msg}, '
+                    f'meta={alert.meta}'
+                )
+                published = publisher.raise_alert(alert)
+                self._logger.debug(
+                    f'Dashboard publisher raise result: id={alert.id}, '
+                    f'published={published}'
+                )
                 ui.notify('Alert raised', type='positive')
             except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                self._logger.error(
+                    f'Dashboard publisher raise failed: error={exc}'
+                )
                 ui.notify(str(exc), type='negative')
 
         def clear_alert() -> None:
@@ -440,9 +485,15 @@ class AlertDashboardServer:
                 alert_id_value = alert_id.value or ''
                 if not alert_id_value:
                     raise ValueError('Alert ID must not be empty')
+                self._logger.debug(
+                    f'Dashboard publisher clear requested: id={alert_id_value}'
+                )
                 publisher.clear(alert_id_value)
                 ui.notify('Clear requested', type='warning')
             except (TypeError, ValueError) as exc:
+                self._logger.error(
+                    f'Dashboard publisher clear failed: error={exc}'
+                )
                 ui.notify(str(exc), type='negative')
 
         with ui.row():
