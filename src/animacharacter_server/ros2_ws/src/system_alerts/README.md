@@ -126,6 +126,26 @@ The dashboard also has a launch file:
 ros2 launch system_alerts dashboard.launch.py
 ```
 
+## Alert broadcaster
+
+Start the outbound TCP broadcaster:
+
+```bash
+ros2 launch system_alerts alert_broadcaster.launch.py
+```
+
+Parameters:
+
+- `topic`: alert action topic, default `/system_alerts`.
+- `tcp_host`: listening host, default `0.0.0.0`.
+- `tcp_port`: listening TCP port, default `9101`.
+- `tcp_queue_size`: maximum queued JSONL records, default `1000`.
+
+Each listener event is sent to every connected TCP client as one newline-
+terminated JSON record. The timestamp is `timestamp_ns`, an integer Unix epoch
+timestamp in nanoseconds. The transmitter is unidirectional; inbound TCP bytes
+are ignored.
+
 Active alerts show their current ttl locally in the browser. Expiration events
 come from `AlertListener`; the web server does not independently publish or
 clear alerts. Multiple browser sessions read the same in-memory dashboard state.

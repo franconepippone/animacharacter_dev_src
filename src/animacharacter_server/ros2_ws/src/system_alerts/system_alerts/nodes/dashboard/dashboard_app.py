@@ -14,8 +14,8 @@ from typing import Any
 from nicegui import ui
 
 from .dashboard_state import DashboardState
-from ..alert import Alert, Event, Level
-from ..publisher import AlertPublisher
+from ...alert import Alert, Event, Level
+from ...publisher import AlertPublisher
 
 
 class AlertDashboardServer:

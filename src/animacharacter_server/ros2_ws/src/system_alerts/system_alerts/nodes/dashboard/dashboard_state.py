@@ -8,7 +8,7 @@ from datetime import datetime
 import threading
 import time
 
-from ..alert import Alert, Event
+from ...alert import Alert, Event
 
 
 @dataclass(frozen=True, slots=True)

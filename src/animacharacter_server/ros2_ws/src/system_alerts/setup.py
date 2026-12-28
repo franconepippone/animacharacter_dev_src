@@ -30,7 +30,8 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'alert_dashboard = system_alerts.nodes.dashboard_node:main',
+            'alert_dashboard = system_alerts.nodes.dashboard.dashboard_node:main',
+            'alert_broadcaster = system_alerts.nodes.alert_broadcaster.broadcaster_node:main',
         ],
     },
 )

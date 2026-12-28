@@ -7,8 +7,8 @@ from rclpy.node import Node
 
 from system_alerts.alert import Alert, AlertAction, Event, JsonDict, Level
 from system_alerts.listener import AlertListener
-from system_alerts.nodes.dashboard_app import AlertDashboardServer
-from system_alerts.nodes.dashboard_state import DashboardState
+from system_alerts.nodes.dashboard.dashboard_app import AlertDashboardServer
+from system_alerts.nodes.dashboard.dashboard_state import DashboardState
 from system_alerts.publisher import AlertPublisher
 from system_alerts.transport import from_ros_message, to_ros_message
 
