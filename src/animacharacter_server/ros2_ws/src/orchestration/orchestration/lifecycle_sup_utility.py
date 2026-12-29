@@ -102,6 +102,11 @@ class LifecycleNodeSupervisor:
         """Request the CLEANUP transition (async)."""
         resp = await self.change_state_async(Transition.TRANSITION_CLEANUP, timeout)
         return bool(resp.success)
+
+    async def transition_async(self, transition_id: int, timeout: float = 1000) -> bool:
+        """Request an arbitrary lifecycle transition and return success."""
+        response = await self.change_state_async(transition_id, timeout)
+        return bool(response.success)
     
     def shutdown(self, timeout_each: float = 1000) -> bool:
         """Request the appropriate SHUTDOWN transition for the current state (sync).

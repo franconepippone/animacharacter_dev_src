@@ -1,0 +1,31 @@
+nodes:
+  hardware_manager:
+    node_name: hardware_manager
+    ros_name: /hardware_manager
+    type: CORE
+    bond_id: hwmng_bond
+    bond_topic: /supervisor_bonds
+    bond_timeout: 40.0
+    lifecycle_timeout: 40.0
+    lifecyclable: true
+    shutdown_timeout: 40.0
+  session_manager:
+    node_name: session_manager
+    ros_name: /session_manager
+    type: CORE
+    bond_id: ssmng_bond
+    bond_topic: /supervisor_bonds
+    bond_timeout: 40.0
+    lifecycle_timeout: 40.0
+    lifecyclable: true
+    shutdown_timeout: 40.0
+  session_connection_server:
+    node_name: session_connection_server
+    ros_name: /session_connection_server
+    type: NON_CORE
+    bond_id: ssconn_bond
+    bond_topic: /supervisor_bonds
+    bond_timeout: 10.0
+    lifecycle_timeout: 10.0
+    lifecyclable: false
+    shutdown_timeout: 10.0

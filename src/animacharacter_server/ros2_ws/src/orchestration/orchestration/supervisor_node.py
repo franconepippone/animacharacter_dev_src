@@ -1,363 +1,351 @@
-"""
-The supervisor node acts at the top level orchestrator for the entire ros2 system.
+from __future__ import annotations
 
-Supervisor subscribes to /process_events and monitors alerts; it's also the only node that owns
-control over /system_status, which is used to publish global status updates.
-An onboard display panel node (or some other signaling tool) can subscribe to /system_status to notify updates.
-
-/process_events mainly catches process crashes/restarts, while alerts catches higher level events that
-every node emits. Based on these events, the supervisor updates a local FSM model of the system, and publishes updates to /system_status. 
-
-"""
-import time
+import signal
+import threading
+from pathlib import Path
+from typing import Callable
 
 import rclpy
-from rclpy.executors import SingleThreadedExecutor, MultiThreadedExecutor
-from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallbackGroup
-from interfaces.msg import ProcessEvent, SystemStatus
-from system_commons import exit_codes as xc
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+
+from lifecycle_msgs.msg import State, Transition
+from system_alerts import Alert, AlertListener, AlertPublisher, Event, Level
 from system_commons import alert_codes as ac
 
-from system_alerts import SysAlertsServer, Level, Alert, AlertActionType
-from system_alerts.alert import empty_alert
-from system_alerts.transport import to_ros_alert, from_ros_alert
+from ament_index_python.packages import get_package_share_directory
 
+from .bond_manager import BondManager
 from .lifecycle_sup_utility import LifecycleNodeSupervisor
-from .launch_utils import SysEventType
-from .ros_async_utils import BetterAsyncNode
-from .state_machine.event_mapper import map_alert_to_system_event
-from .state_machine.system_fsm import SystemFSM, SystemState, SystemEvent
-from .heartbeats import HeartbeatListener
-
-from system_commons import proc_names as pn
-
-PROCESS_EVENTS_TOPIC = "/process_events"
-SYSTEM_STATUS_TOPIC = "/system_status"
-
-# some constants
-SHUTDOWN_POSTPONE_TIME = 1.0 #seconds
-
+from .node_config import ManagedNodeConfig, NodeType, load_node_config
+from .ros_async_utils import BetterAsyncNode, wait_until
 
 
 class Supervisor(BetterAsyncNode):
-    def __init__(self):
+    """Coordinates bond formation, lifecycle activation, and graceful teardown."""
+
+    def __init__(self) -> None:
         super().__init__("supervisor")
 
-        self.rcbg = ReentrantCallbackGroup()
-        self.shutdown_cbg = MutuallyExclusiveCallbackGroup() # makes shutdown coroutine mutually exclusive
+        self.reentrant_group = ReentrantCallbackGroup()
+        self.shutdown_group = MutuallyExclusiveCallbackGroup()
+        self.shutdown_lock = threading.Lock()
+        self.shutdown_started = False
+        self.shutdown_reason = ""
+        self.shutdown_level = Level.WARN
+        self._shutdown_requested = False
 
-        # hook for all system-level events produced by the launch systems (process start / exit / crash)
-        self.sysevents_sub = self.create_subscription(
-            ProcessEvent,
-            PROCESS_EVENTS_TOPIC,
-            self.on_process_event_cb,
-            5
+        package_share = Path(get_package_share_directory("orchestration"))
+        config_path = package_share / "config" / "nodes.yaml"
+        self.node_configs = load_node_config(config_path)
+        self.lifecycle_sups = {
+            name: LifecycleNodeSupervisor(self, config.ros_name)
+            for name, config in self.node_configs.items()
+            if config.lifecyclable
+        }
+
+        self.alert_publisher = AlertPublisher(self)
+        self.alert_listener = AlertListener(self, self.on_system_alert)
+
+        self.bonds = BondManager(
+            self,
+            self.node_configs,
+            on_formed=self.on_bond_formed,
+            on_broken=self.on_bond_broken,
         )
 
-        # emits status update events on this topic; UI (monitor panel) nodes can subscribe to this to notify user of current system state
-        self.sys_status_pub = self.create_publisher(
-            SystemStatus,
-            SYSTEM_STATUS_TOPIC,
-            5
+        self.create_timer(
+            0.1,
+            self.poll_shutdown_request,
+            callback_group=self.reentrant_group,
+        )
+        self.create_one_shot_timer(
+            0.0,
+            self.entrypoint,
+            callback_group=self.reentrant_group,
+        )
+        self.get_logger().info("Supervisor node instantiated.")
+
+    def on_system_alert(self, event: Event, alert: Alert) -> None:
+        if event not in (Event.RAISE, Event.UPDATE):
+            return
+        if alert.level != Level.FATAL:
+            return
+        self.get_logger().fatal(
+            f"Fatal system alert received: id={alert.id}, message={alert.msg}"
+        )
+        self.request_graceful_shutdown(
+            f"fatal system alert {alert.id}",
+            Level.FATAL,
+            alert.meta,
         )
 
-        # create all lifecycle supervisors components for all lifecycle nodes of the system
-        self.hwmng_sup = LifecycleNodeSupervisor(self, '/hardware_manager')
-        self.ssmng_sup = LifecycleNodeSupervisor(self, '/session_manager')
+    def on_bond_formed(self, config: ManagedNodeConfig) -> None:
+        self.get_logger().info(f"Bond formed for {config.node_name}: {config.bond_id}")
+        if config.type == NodeType.NON_CORE:
+            self.alert_publisher.clear(ac.NONCORE_BOND_LOST)
 
-        # -----------------
-        # Host Alert server
-        self.alert_server = SysAlertsServer(self)
-        self.alert_server.on_alert_change(self.on_alert_change_cb)
+    def on_bond_broken(self, config: ManagedNodeConfig) -> None:
+        if config.type == NodeType.CORE:
+            self.get_logger().error(
+                f"Core bond broken: {config.node_name} ({config.bond_id})"
+            )
+            self.alert_publisher.raise_alert(
+                Alert(
+                    id=ac.CORE_BOND_LOST,
+                    level=Level.FATAL,
+                    ttl=-1.0,
+                    msg=f"Core node bond lost: {config.node_name}",
+                    meta={"node_name": config.node_name, "bond_id": config.bond_id},
+                )
+            )
+            self.request_graceful_shutdown(
+                f"core bond lost: {config.node_name}",
+                Level.FATAL,
+            )
+            return
 
-        self.fault_ref_alert: Alert | None = None
+        self.get_logger().warning(
+            f"Non-core bond broken: {config.node_name} ({config.bond_id})"
+        )
+        self.alert_publisher.raise_alert(
+            Alert(
+                id=ac.NONCORE_BOND_LOST,
+                level=Level.WARN,
+                ttl=-1.0,
+                msg=f"Non-core node bond lost: {config.node_name}",
+                meta={"node_name": config.node_name, "bond_id": config.bond_id},
+            )
+        )
 
-        # -----------------
-        # Heartbeat listener
-        self.hb = HeartbeatListener(self, self.on_heartbeat_timeout_cb)
+    def request_graceful_shutdown(
+        self,
+        reason: str,
+        level: Level = Level.WARN,
+        meta: dict[str, object] | None = None,
+    ) -> None:
+        with self.shutdown_lock:
+            if self.shutdown_started or self._shutdown_requested:
+                return
+            self.shutdown_started = True
+            self._shutdown_requested = True
+            self.shutdown_reason = reason
+            self.shutdown_level = level
 
-        # -----------------
-        # System State machine representation
-        self.fsm = SystemFSM()
+        self.alert_publisher.raise_alert(
+            Alert(
+                id=ac.SUPERVISOR_SHUTDOWN,
+                level=level,
+                ttl=-1.0,
+                msg=f"Graceful shutdown initiated: {reason}",
+                meta={"reason": reason, **(meta or {})},
+            )
+        )
+        self.get_logger().warning(f"Graceful shutdown requested: {reason}")
 
-        def imalive():
-            self.get_logger().info("imalive")
+    def poll_shutdown_request(self) -> None:
+        if not self._shutdown_requested:
+            return
+        if self.executor is None:
+            return
+        self._shutdown_requested = False
+        self.executor.create_task(self.shutdown_system())
 
-        #self.create_timer(.5, imalive)
-
-        self.create_one_shot_timer(0.0, self.entrypoint) # schedule entrypoint to run as soon as the executor starts
-
-        self.get_logger().info('Supervisor node instantiated.')
-
-    ### ============================
-    ### UTILITY METHODS
-    ### ============================
-
-    def is_system_degraded(self) -> bool:
-        return len(self.alert_server.get_active_alerts()) > 0
-
-    def publish_system_status(self, legal: bool = True, is_degraded: bool | None = None):
-        """Grabs current status from FSM and publishes it to /system_status"""
-        msg = SystemStatus()
-        msg.state_id = self.fsm.state.name
-        msg.is_degraded = self.is_system_degraded() if is_degraded is None else is_degraded
-        msg.legal = legal
-        msg.timestamp = time.monotonic_ns() // 1_000_000
-        msg.fault_ref = to_ros_alert(self.fault_ref_alert if self.fault_ref_alert is not None else empty_alert())
-
-        self.sys_status_pub.publish(msg)
-
-    ### ============================
-    ### SYSTEM LIFECYCLE MANAGEMENT
-    ### ============================
-    
-    async def entrypoint(self):
-        """Routine executed as soon as the node enters the executor loop"""
-
-        self.get_logger().info('Supervisor node entered executor.')
-
-        await self.asleep(.5)
-
-        self.publish_system_status(legal=True) # at this stage should always be BOOTING
-
+    async def entrypoint(self) -> None:
+        self.get_logger().info("Supervisor startup procedure entered.")
         ok = await self.spinup_system()
         if not ok:
-            # move fsm to fault
-            res = self.fsm.change_state(SystemState.FAULT)
-            self.publish_system_status(legal=True) # at this stage should always be BOOTING
-            await self.asleep(1) # let nodes process status update to fault
-            await self.shutdown_system()
+            self.request_graceful_shutdown(
+                "startup bond or lifecycle validation failed",
+                Level.FATAL,
+            )
             return
-
-        res = self.fsm.change_state(SystemState.STANDBY)
-        self.publish_system_status(legal=res.legal_transition)
-
-        self.get_logger().info("Supervisor startup routine completed succesfully.")
-
+        self.get_logger().info("Supervisor startup procedure completed.")
 
     async def spinup_system(self) -> bool:
-        """Attempts to bring the whole system up"""
+        self.bonds.start_all()
 
-        # worst-case 8 second hang
-        self.hwmng_sup.wait_readyness(2)
-        self.ssmng_sup.wait_readyness(2)
-
-        if not await self.hwmng_sup.configure_async():
-            # activation of hwmng is done by sessmng node
-            self.get_logger().error("Could not configure hardware manager node, aborting spinup.")
-            return False
-        
-        if not await self.ssmng_sup.configure_async():
-            self.get_logger().error("Could not configure session manager node, aborting spinup.")
-            return False
-
-        if not await self.ssmng_sup.activate_async():
-            self.get_logger().error("Could not activate session manager node, aborting spinup.")
-            return False
-
-        return True
-    
-        ### READY SYSTEM WIP
-        
-        waiting_for = {"hardware_manager", "session_manager"}
-
-        def is_ready(alert: Alert) -> bool:
-            return (
-                alert.level == Level.INFO
-                and alert.brief.upper() == "READY"
-                and alert.src.lstrip("/") in waiting_for
+        bond_operations: list[Callable[[], object]] = []
+        for name, config in self.node_configs.items():
+            bond_operations.append(
+                lambda name=name, config=config: wait_until(
+                    self,
+                    lambda name=name: self.bonds.get_status(name).formed,
+                    config.bond_timeout,
+                    poll_interval=0.05,
+                )
             )
-
-        for alert in self.alert_server.get_active_alerts().values():
-            if is_ready(alert):
-                waiting_for.discard(alert.src.lstrip("/"))
-
-        deadline = time.monotonic() + 10.0
-        while waiting_for:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self.get_logger().warning(
-                    f"Timed out waiting for READY from: {', '.join(sorted(waiting_for))}."
+        bond_results = await self.run_parallel(bond_operations)
+        for (name, config), deadline_ok in zip(
+            self.node_configs.items(),
+            bond_results,
+        ):
+            if deadline_ok:
+                continue
+            if config.type == NodeType.CORE:
+                self.get_logger().error(
+                    f"Core bond timeout for {config.node_name} "
+                    f"after {config.bond_timeout:.1f}s"
                 )
                 return False
+            self.get_logger().warning(
+                f"Non-core bond timeout for {config.node_name}; "
+                "continuing in background."
+            )
+            self.alert_publisher.raise_alert(
+                Alert(
+                    id=ac.NONCORE_BOND_LOST,
+                    level=Level.WARN,
+                    ttl=-1.0,
+                    msg=f"Non-core node bond unavailable: {config.node_name}",
+                    meta={"node_name": config.node_name, "bond_id": config.bond_id},
+                )
+            )
 
-            action, alert = await self.alert_server.wait_alert_change(remaining)
-            if action is AlertActionType.RAISE and alert is not None and is_ready(alert):
-                waiting_for.discard(alert.src.lstrip("/"))
-            
+        operations: list[Callable[[], object]] = []
+        for name, config in self.node_configs.items():
+            if not config.lifecyclable:
+                continue
+            sup = self.lifecycle_sups[name]
+            operations.append(
+                lambda sup=sup, config=config: self.lifecycle_to_active(
+                    sup,
+                    config,
+                )
+            )
 
+        results = await self.run_parallel(operations)
+        for (name, config), result in zip(
+            (
+                (name, config)
+                for name, config in self.node_configs.items()
+                if config.lifecyclable
+            ),
+            results,
+        ):
+            if result is True:
+                continue
+            if config.type == NodeType.CORE:
+                self.get_logger().error(
+                    f"Core node {config.node_name} failed to reach active"
+                )
+                return False
+            self.get_logger().warning(
+                f"Non-core node {config.node_name} failed to reach active"
+            )
+            self.alert_publisher.raise_alert(
+                Alert(
+                    id=ac.NODE_LIFECYCLE_FAILED,
+                    level=Level.WARN,
+                    ttl=-1.0,
+                    msg=f"Lifecycle failed: {config.node_name}",
+                    meta={"node_name": config.node_name},
+                )
+            )
         return True
 
-    async def shutdown_system(self):
-        """Attempts to shut down the whole system:
-        - shutdown all lifecycle nodes
-        - notify /system_status of result
-        - shutdown this node (exits the application) -> launch system emits Shutdown()
-        """
-        
+    async def lifecycle_to_active(
+        self,
+        sup: LifecycleNodeSupervisor,
+        config: ManagedNodeConfig,
+    ) -> bool:
+        state = await sup.get_state_async(config.lifecycle_timeout)
+        if state is None:
+            return False
+        if state == State.PRIMARY_STATE_ACTIVE:
+            return True
+        if state == State.PRIMARY_STATE_UNCONFIGURED:
+            configured = await sup.change_state_async(
+                Transition.TRANSITION_CONFIGURE,
+                config.lifecycle_timeout,
+            )
+            if not configured.success:
+                return False
+        inactive = await sup.change_state_async(
+            Transition.TRANSITION_ACTIVATE,
+            config.lifecycle_timeout,
+        )
+        return bool(inactive.success)
 
-        self.get_logger().warning('System shutdown initiated.')
+    async def run_parallel(
+        self,
+        operations: list[Callable[[], object]],
+    ) -> tuple[object | None, ...]:
+        executor = self.executor
+        if executor is None:
+            raise RuntimeError("Supervisor executor is unavailable")
+        tasks = [executor.create_task(operation()) for operation in operations]
+        timeout = max(
+            (
+                config.lifecycle_timeout
+                for config in self.node_configs.values()
+                if config.lifecyclable
+            ),
+            default=10.0,
+        )
+        results: list[object | None] = []
+        for task in tasks:
+            result = await self.wait_future(task, timeout)
+            results.append(result)
+        return tuple(results)
 
-        results = await self.agather(
-                    self.hwmng_sup.shutdown_async(timeout_each=2),
-                    self.ssmng_sup.shutdown_async(timeout_each=2)
-                )
-
-        ok = all(results)
-
-        self.get_logger().warning(f'Lifecycle nodes all shutdown: {ok}.')
-
-        # update state and publish updates
-        res = self.fsm.force_change_state(SystemState.SHUTDOWN)
-        self.publish_system_status(legal=res.legal_transition)
-        if not res.legal_transition:
-            self.get_logger().error(f'Illegal state change forced to SHUTDOWN state.')
-        else:
-            self.get_logger().warning(f'System state changed to SHUTDOWN state.')
-
-        await self.asleep(1.0) # let shutdown status publication propagate
-
-        self.get_logger().warning(f'Destroying rclpy context.')
-        rclpy.shutdown() # this releases executor.spin() and exits process
-
-    ### ============================
-    ### CALLBACKS
-    ### ============================
-
-    def on_alert_change_cb(self, action: AlertActionType, alert: Alert):
-        """Main trigger for updating the system state based on semantic alert events."""
-
-        self.get_logger().debug(f"Got alert {action.name} request for alert: {alert}")
-
-        event = map_alert_to_system_event(action, alert)
-        if event is None:
+    async def shutdown_system(self) -> None:
+        if not self.shutdown_started:
             return
+        self.get_logger().warning(
+            f"System graceful shutdown initiated: {self.shutdown_reason}"
+        )
 
-        if event is SystemEvent.FATAL_FAULT:
-            self.fault_ref_alert = alert
-
-        result = self.fsm.process_event(event)
-        self.publish_system_status(result.legal_transition) # always publish for now
-
-        if result.changed:
-
-            if not result.legal_transition:
-                self.get_logger().warning(
-                    f"Illegal state change forced from {result.prev_state.name} to {result.new_state.name}."
+        operations: list[Callable[[], object]] = []
+        configs: list[ManagedNodeConfig] = []
+        for name, config in self.node_configs.items():
+            if not config.lifecyclable:
+                continue
+            sup = self.lifecycle_sups[name]
+            configs.append(config)
+            operations.append(
+                lambda sup=sup, config=config: sup.shutdown_async(
+                    config.shutdown_timeout
                 )
-            else:
-                self.get_logger().info(
-                    f"System state changed from {result.prev_state.name} to {result.new_state.name}."
-                )
-
-            if self.fsm.state == SystemState.FAULT:
-                self.get_logger().error(
-                    f"System transitioned to FAULT state, scheduling shutdown in {SHUTDOWN_POSTPONE_TIME} seconds."
-                )
-                self.create_one_shot_timer(
-                    SHUTDOWN_POSTPONE_TIME,
-                    self.shutdown_system,
-                    callback_group=self.shutdown_cbg,
-                )
-    
-    def on_process_event_cb(self, event: ProcessEvent):
-        # this is sketch code, needs testing
-
-        evt_type = SysEventType(event.event_type)
-
-        self.get_logger().debug(f"Got process event: (name={event.proc_name}, type={evt_type.name}, code={event.exit_code})")
-
-        """
-        We listen for process events and redirect them to the alert system. If a core process crashes, 
-        a FATAL alert is raised and shutdown is initiated.
-        
-        """
-
-        if pn.get_domain_from_proc_name(event.proc_name) == pn.DOMAIN_CORE:
-            
-            if evt_type in (SysEventType.EXIT, SysEventType.CRASH) :
-                action = 'crashed' if evt_type == SysEventType.CRASH else 'exited'
-                exit_cause = xc.get_cause(event.exit_code)
-
-                self.get_logger().warning(f"The core process \"{event.proc_name}\" has {action} with code: {event.exit_code}, "
-                        f"Raising FATAL alert: {exit_cause}")
-
-                # turn this process event into an alert
-                ftl_alert = Alert(
-                    level=Level.FATAL,
-                    src = event.proc_name or "unknown-process",
-                    code = ac.FTL_CORE_PROC_CRASH,
-                    subcode = event.exit_code, # keep the original process exit code
-                    brief=f"Core process {action}",
-                    description=f"The core process \"{event.proc_name}\" has crashed with code: {event.exit_code}.\nCause: {exit_cause}",
-                )
-                self.alert_server.raise_alert(ftl_alert)
-
-        # non critical event
-        else:
-            if evt_type in (SysEventType.EXIT, SysEventType.CRASH) :
-                action = 'crashed' if evt_type == SysEventType.CRASH else 'exited'
-                exit_cause = xc.get_cause(event.exit_code)
-
-                self.get_logger().warning(f"The non-critical process \"{event.proc_name}\" has {action} with code: {event.exit_code}, "
-                        f"Raising ERR alert: {exit_cause}")
-
-                # turn this process event into an ERR alert
-                err_alert = Alert(
-                    level=Level.ERR,
-                    src = event.proc_name or "unknown-process",
-                    code = ac.ERR_NONCRITICAL_PROC_CRASH,
-                    subcode = event.exit_code, # keep the original process exit code
-                    brief=f"Non-critical process {action}",
-                    description=f"The non-critical process \"{event.proc_name}\" has crashed with code: {event.exit_code}.\nCause: {exit_cause}",
-                    ttl = 30.0 # this alert is temporary, it will be cleared after 30 seconds
-                )
-                self.alert_server.raise_alert(err_alert)
-
-
-            if evt_type == SysEventType.START:
-                pass
-                # implement restart counter
-            
-    def on_heartbeat_timeout_cb(self, hb_name: str) -> None:
-        if pn.get_domain_from_proc_name(hb_name) == pn.DOMAIN_CORE:
-            self.get_logger().warning(f"The core process \"{hb_name}\" heartbeat as timed out, raising fatal alert.")
-
-            ftl_alert = Alert(
-                level=Level.FATAL,
-                src = hb_name,
-                code = ac.HEARTBEAT_TIMEOUT,
-                brief=f"Heartbeat {hb_name} has timed out",
-                description=f"The core process \"{hb_name}\" heartbeat has timed out.",
             )
-            self.alert_server.raise_alert(ftl_alert)
 
-        else:
-            self.get_logger().warning(f"The process \"{hb_name}\" heartbeat as timed out, raising WRN alert.")
-            alrt = Alert(
-                level=Level.WARN,
-                src = hb_name,
-                code = ac.HEARTBEAT_TIMEOUT,
-                brief=f"Heartbeat {hb_name} has timed out",
-                description=f"The non critical process \"{hb_name}\" heartbeat has timed out.",
-            )
-            self.alert_server.raise_alert(alrt)
+        executor = self.executor
+        if executor is not None:
+            tasks = [executor.create_task(operation()) for operation in operations]
+            for config, task in zip(configs, tasks):
+                result = await self.wait_future(task, config.shutdown_timeout)
+                if result is not True:
+                    self.get_logger().warning(
+                        f"Lifecycle shutdown timed out or failed for "
+                        f"{config.node_name}"
+                    )
+
+        self.bonds.stop_all()
+        self.alert_listener.destroy()
+        self.get_logger().warning("Destroying rclpy context after graceful shutdown.")
+        rclpy.shutdown(context=self.context)
 
 
+def _on_sigint(node: Supervisor) -> None:
+    node.request_graceful_shutdown("SIGINT received", Level.WARN)
 
 
-def main(args=None):
+def main(args: list[str] | None = None) -> None:
     rclpy.init(args=args)
-
     node = Supervisor()
+    previous_sigint = signal.signal(
+        signal.SIGINT,
+        lambda _signum, _frame: _on_sigint(node),
+    )
+
     executor = MultiThreadedExecutor()
     executor.add_node(node)
-
-    executor.spin()
-    node.get_logger().warning("Supervisor node executor spin() has exited, shutting down node.")
-
-    node.destroy_node()
-    if rclpy.ok():
-        rclpy.shutdown()
-    
-    exit(0) # if we reach this point, then this shutdown was intentional
+    try:
+        executor.spin()
+    finally:
+        signal.signal(signal.SIGINT, previous_sigint)
+        if rclpy.ok(context=node.context):
+            node.bonds.stop_all()
+            node.alert_listener.destroy()
+            node.destroy_node()
+        rclpy.shutdown(context=node.context)

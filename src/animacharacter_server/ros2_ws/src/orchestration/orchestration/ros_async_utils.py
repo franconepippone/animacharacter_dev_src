@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Awaitable, Callable, Any, TypeVar, cast
+from typing import Awaitable, Callable, Any, TypeVar, cast, Sequence
 
 from rclpy.timer import Timer
 from rclpy.node import Node
@@ -192,6 +192,42 @@ async def wait_future(
         node.destroy_timer(timer)
 
 
+async def wait_until(
+    node: Node,
+    predicate: Callable[[], bool],
+    timeout: float,
+    poll_interval: float = 0.05,
+    callback_group: CallbackGroup | None = None,
+) -> bool:
+    """Poll a synchronous predicate with a ROS timer-backed async loop."""
+    if timeout < 0:
+        raise ValueError("timeout must not be negative")
+    elapsed = 0.0
+    while elapsed < timeout:
+        if predicate():
+            return True
+        await asleep(node, min(poll_interval, timeout - elapsed))
+        elapsed += poll_interval
+    return predicate()
+
+
+async def run_parallel(
+    node: Node,
+    operations: Sequence[Callable[[], Awaitable[T]]],
+    timeout: float,
+) -> tuple[T | None, ...]:
+    """Run async operations concurrently, timing out each operation equally."""
+    executor = node.executor
+    if executor is None:
+        raise RuntimeError("No executor provided")
+
+    futures = [executor.create_task(operation()) for operation in operations]
+    return tuple(
+        await wait_future(node, future, timeout)
+        for future in futures
+    )
+
+
 class BetterAsyncNode(Node):
     """
     A Node subclass providing convenient async utilities.
@@ -236,3 +272,25 @@ class BetterAsyncNode(Node):
             timeout,
             callback_group,
         )
+
+    async def wait_until(
+        self,
+        predicate: Callable[[], bool],
+        timeout: float,
+        poll_interval: float = 0.05,
+        callback_group: CallbackGroup | None = None,
+    ) -> bool:
+        return await wait_until(
+            self,
+            predicate,
+            timeout,
+            poll_interval,
+            callback_group,
+        )
+
+    async def run_parallel(
+        self,
+        operations: Sequence[Callable[[], Awaitable[T]]],
+        timeout: float,
+    ) -> tuple[T | None, ...]:
+        return await run_parallel(self, operations, timeout)

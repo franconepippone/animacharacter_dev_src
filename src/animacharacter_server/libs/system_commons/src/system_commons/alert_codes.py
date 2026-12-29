@@ -21,3 +21,9 @@ FTL_HW_CONTROLLER_FATAL = 180
 FTL_CORE_PROC_CRASH = 200
 ERR_NONCRITICAL_PROC_CRASH = 230
 HEARTBEAT_TIMEOUT = 220 # heartbeat timeout
+
+# modern orchestration alerts (system_alerts IDs)
+SUPERVISOR_SHUTDOWN = "supervisor.shutdown"
+CORE_BOND_LOST = "bond.core.lost"
+NONCORE_BOND_LOST = "bond.noncore.lost"
+NODE_LIFECYCLE_FAILED = "lifecycle.node.failed"

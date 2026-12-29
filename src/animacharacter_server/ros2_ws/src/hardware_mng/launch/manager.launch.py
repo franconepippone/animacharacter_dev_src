@@ -9,14 +9,11 @@ from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     OpaqueFunction,
-    RegisterEventHandler,
 )
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
-from orchestration.launch_utils import on_process_exit, on_process_start
-from system_commons.proc_names import HARDWARE_MANAGER
 
 
 def _launch_manager(context: Any) -> list[Any]:
@@ -74,8 +71,6 @@ def _launch_manager(context: Any) -> list[Any]:
     )
     return [
         hardware_manager,
-        RegisterEventHandler(on_process_start(hardware_manager, HARDWARE_MANAGER)),
-        RegisterEventHandler(on_process_exit(hardware_manager, HARDWARE_MANAGER)),
     ]
 
 

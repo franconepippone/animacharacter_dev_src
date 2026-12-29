@@ -1,13 +1,12 @@
 import os
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription, RegisterEventHandler, EmitEvent, ExecuteProcess, TimerAction, LogInfo
+from launch.actions import IncludeLaunchDescription, RegisterEventHandler, EmitEvent, TimerAction, LogInfo
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch_ros.actions import Node
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from ament_index_python.packages import get_package_share_directory
 
-from orchestration.launch_utils import publish_system_status
 
 """
 This is the primary entrypoint to the ros2 application. In here, all processes are configured and launched.
@@ -53,8 +52,6 @@ def generate_launch_description():
         OnProcessExit(
             target_action=supervisor_node,
             on_exit=[
-                # Pubblicazione diretta di emergenza
-                #publish_system_status(0, "hello"), NOT NEEDED?
                 LogInfo(msg=f"Supervisor process exited, issuing a global shutdown in {SHUTDOWN_GUARD_TIME} seconds"),
                 TimerAction(
                     period=SHUTDOWN_GUARD_TIME, # TODO wait 5 seconds?
@@ -83,11 +80,17 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(os.path.join(pkg_path, 'launch', 'diagnostics.launch.py'))
     )
 
+    delayed_managed_nodes = TimerAction(
+        period=3.0,
+        actions=[
+            dagnostics_launch,
+            core_launch,
+            monitor_launch,
+        ],
+    )
+
     return LaunchDescription([
         supervisor_node,
-        dagnostics_launch,
-        core_launch,
-        monitor_launch,
-        
+        delayed_managed_nodes,
         supervisor_die_handler,
     ])

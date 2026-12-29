@@ -1,0 +1,78 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any, Mapping
+
+import yaml
+
+
+class NodeType(str, Enum):
+    CORE = "CORE"
+    NON_CORE = "NON_CORE"
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedNodeConfig:
+    node_name: str
+    ros_name: str
+    type: NodeType
+    bond_id: str
+    bond_topic: str = "/supervisor_bonds"
+    bond_timeout: float = 10.0
+    lifecycle_timeout: float = 10.0
+    lifecyclable: bool = True
+    shutdown_timeout: float = 10.0
+    respawn: bool = False
+    respawn_delay: float = 1.0
+    respawn_max_retries: int = -1
+
+    def __post_init__(self) -> None:
+        if not self.node_name:
+            raise ValueError("node_name must not be empty")
+        if not self.ros_name.startswith("/"):
+            raise ValueError("ros_name must be fully qualified")
+        if not self.bond_id:
+            raise ValueError("bond_id must not be empty")
+        for name in ("bond_timeout", "lifecycle_timeout", "shutdown_timeout", "respawn_delay"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must not be negative")
+
+
+def load_node_config(path: str | Path) -> dict[str, ManagedNodeConfig]:
+    config_path = Path(path)
+    with config_path.open("r", encoding="utf-8") as stream:
+        document: Any = yaml.safe_load(stream)
+    if not isinstance(document, Mapping):
+        raise ValueError(f"Node configuration '{config_path}' must be a mapping")
+
+    raw_nodes = document.get("nodes")
+    if not isinstance(raw_nodes, Mapping):
+        raise ValueError("Node configuration must contain a 'nodes' mapping")
+
+    result: dict[str, ManagedNodeConfig] = {}
+    for key, raw in raw_nodes.items():
+        if not isinstance(key, str) or not isinstance(raw, Mapping):
+            raise ValueError("Each node entry must have a string name and mapping value")
+        try:
+            node_type = NodeType(str(raw.get("type", "NON_CORE")).upper())
+        except ValueError as exc:
+            raise ValueError(f"Invalid type for node '{key}'") from exc
+        result[key] = ManagedNodeConfig(
+            node_name=str(raw["node_name"]),
+            ros_name=str(raw["ros_name"]),
+            type=node_type,
+            bond_id=str(raw["bond_id"]),
+            bond_topic=str(raw.get("bond_topic", "/supervisor_bonds")),
+            bond_timeout=float(raw.get("bond_timeout", 10.0)),
+            lifecycle_timeout=float(raw.get("lifecycle_timeout", 10.0)),
+            lifecyclable=bool(raw.get("lifecyclable", True)),
+            shutdown_timeout=float(raw.get("shutdown_timeout", 10.0)),
+            respawn=bool(raw.get("respawn", False)),
+            respawn_delay=float(raw.get("respawn_delay", 1.0)),
+            respawn_max_retries=int(raw.get("respawn_max_retries", -1)),
+        )
+    if not result:
+        raise ValueError("Node configuration must define at least one node")
+    return result
