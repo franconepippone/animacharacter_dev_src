@@ -11,6 +11,7 @@ from orchestration.ros_async_utils import (
     asleep,
     agather,
     create_one_shot_timer,
+    run_parallel,
     wait_future,
 )
 
@@ -153,6 +154,33 @@ def test_agather_multiple_coroutines(node, executor_thread):
     task = executor_thread.create_task(node.agather(work(3), work(1), work(2)))
     res = wait_for_task_result(task, timeout=3.0)
     assert set(res) == {2, 4, 6}
+
+
+def test_run_parallel_returns_typed_results_in_input_order(node, executor_thread):
+    """Keep the async operation's value type and preserve configured ordering."""
+    async def work(value: int, delay: float) -> int:
+        await node.asleep(delay)
+        return value
+
+    operations = [
+        lambda: work(1, 0.06),
+        lambda: work(2, 0.01),
+    ]
+    task = executor_thread.create_task(
+        run_parallel(node, operations, [0.2, 0.2])
+    )
+
+    assert wait_for_task_result(task, timeout=2.0) == (1, 2)
+
+
+def test_run_parallel_requires_one_timeout_per_operation(node, executor_thread):
+    """Reject ambiguous timeout configuration instead of silently defaulting."""
+    task = executor_thread.create_task(
+        run_parallel(node, [lambda: node.asleep(0.01)], [])
+    )
+
+    with pytest.raises(ValueError, match="timeout count"):
+        wait_for_task_result(task, timeout=1.0)
 
 
 def test_create_one_shot_timer_invokes_callback_once(node, executor_thread):

@@ -1,3 +1,5 @@
+"""Validated configuration types for the supervisor's managed-node table."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -9,12 +11,20 @@ import yaml
 
 
 class NodeType(str, Enum):
+    """Policy group used for startup and bond-loss decisions."""
+
     CORE = "CORE"
     NON_CORE = "NON_CORE"
 
 
 @dataclass(frozen=True, slots=True)
 class ManagedNodeConfig:
+    """Per-node policy consumed by supervisor, bond manager, and launch files.
+
+    Keeping ownership and timing values together lets a new managed process be
+    declared once in the node table rather than branching on its name in code.
+    """
+
     node_name: str
     ros_name: str
     type: NodeType
@@ -29,18 +39,29 @@ class ManagedNodeConfig:
     respawn_max_retries: int = -1
 
     def __post_init__(self) -> None:
+        """Reject invalid identifiers and negative timeout/restart delays."""
         if not self.node_name:
             raise ValueError("node_name must not be empty")
         if not self.ros_name.startswith("/"):
             raise ValueError("ros_name must be fully qualified")
         if not self.bond_id:
             raise ValueError("bond_id must not be empty")
-        for name in ("bond_timeout", "lifecycle_timeout", "shutdown_timeout", "respawn_delay"):
+        for name in (
+            "bond_timeout",
+            "lifecycle_timeout",
+            "shutdown_timeout",
+            "respawn_delay",
+        ):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must not be negative")
 
 
 def load_node_config(path: str | Path) -> dict[str, ManagedNodeConfig]:
+    """Load and validate the supervisor's YAML table of managed processes.
+
+    The returned mapping is keyed by the stable table key used internally;
+    each value carries the ROS name and policies used during startup/teardown.
+    """
     config_path = Path(path)
     with config_path.open("r", encoding="utf-8") as stream:
         document: Any = yaml.safe_load(stream)

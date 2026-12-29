@@ -1,82 +1,36 @@
+"""Executor-aware async building blocks used by orchestration workflows."""
+
 from __future__ import annotations
 
-from typing import Awaitable, Callable, Any, TypeVar, cast, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, TypeVar, cast
 
-from rclpy.timer import Timer
-from rclpy.node import Node
+from rclpy.callback_groups import CallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import Executor
-from rclpy.task import Future
-from rclpy.callback_groups import ReentrantCallbackGroup, CallbackGroup
-
+from rclpy.node import Node
+from rclpy.task import Future, Task
+from rclpy.timer import Timer
 
 T = TypeVar("T")
 
-cb_group = ReentrantCallbackGroup()
+_DEFAULT_CALLBACK_GROUP = ReentrantCallbackGroup()
 
 
+def _schedule(executor: Executor, awaitable: Awaitable[T]) -> Task[T]:
+    """Schedule an awaitable despite rclpy's callback-only executor annotation."""
+    callback = cast(Callable[[], T], awaitable)
+    return cast(Task[T], executor.create_task(callback))
 
-### CONSIDER THIS METHOD OF PERFORMING BLOCKING WAITS
 
-##def call(
-#        self,
-#        request: SrvRequestT,
-#        timeout_sec: Optional[float] = None
-#    ) -> Optional[SrvResponseT]:
-#        """
-#        Make a service request and wait for the result.
-#
-#        .. warning:: Do not call this method in a callback, or a deadlock or timeout may occur.
-#
-#        :param request: The service request.
-#        :param timeout_sec: Seconds to wait. If ``None``, then wait forever.
-#        :return: The service response.
-#        :raises: TypeError if the type of the passed request isn't an instance
-#          of the Request type of the provided service when the client was
-#          constructed.
-#        :raises: TimeoutError if the response is not available within the timeout.
-#        """
-#        if not isinstance(request, self.srv_type.Request):
-#            raise TypeError()
-#
-#        event = threading.Event()
-#
-#        def unblock(future: Future[SrvResponseT]) -> None:
-#            nonlocal event
-#            event.set()
-#
-#        future = self.call_async(request)
-#        future.add_done_callback(unblock)
-#
-#        # Check future.done() before waiting on the event.
-#        # The callback might have been added after the future is completed,
-#        # resulting in the event never being set.
-#        if not future.done():
-#            if not event.wait(timeout_sec):
-#                # Timed out. remove_pending_request() to free resources
-#                self.remove_pending_request(future)
-#                raise TimeoutError()
-#
-#        exception = future.exception()
-#        if exception is not None:
-#            raise exception
-#        return future.result()
-
-async def asleep(
-    node: Node,
-    seconds: float,
-) -> None:
+async def asleep(node: Node, seconds: float) -> None:
+    """Wait for a timer interval without blocking an executor worker."""
     future: Future[None] = Future()
 
     def wakeup() -> None:
         if not future.done():
             future.set_result(None)
 
-    timer = node.create_timer(
-        seconds,
-        wakeup,
-        callback_group=cb_group,
-    )
-
+    timer = node.create_timer(seconds, wakeup, callback_group=_DEFAULT_CALLBACK_GROUP)
     try:
         await future
     finally:
@@ -88,28 +42,20 @@ async def agather(
     *coroutines: Awaitable[T],
     executor: Executor | None = None,
 ) -> tuple[T, ...]:
-    """
-    Schedule multiple coroutines on a rclpy executor and wait for all.
+    """Schedule related coroutines concurrently and return results in input order.
+
+    The supervisor uses this to transition multiple managed nodes without
+    serializing their lifecycle service requests.
     """
     if executor is None:
         executor = node.executor
-
     if executor is None:
-        raise RuntimeError(
-            "No executor provided and node has no executor."
-        )
+        raise RuntimeError("No executor provided and node has no executor.")
 
-    tasks = [
-        executor.create_task(coro)  # type: ignore
-        for coro in coroutines
-    ]
-
-    results: list[T] = []
-
-    for task in tasks:
-        results.append(await task)
-
-    return tuple(results)
+    tasks = [_schedule(executor, coro) for coro in coroutines]
+    # These tasks are the original coroutines, not timeout wrappers; all finish
+    # with their declared T result unless they raise.
+    return cast(tuple[T, ...], tuple([await task for task in tasks]))
 
 
 def create_one_shot_timer(
@@ -118,8 +64,10 @@ def create_one_shot_timer(
     callback: Callable[[], Awaitable[Any]],
     callback_group: CallbackGroup | None = None,
 ) -> Timer:
-    """
-    Create a timer that invokes an async callback once.
+    """Schedule an async callback once using the node's executor.
+
+    The supervisor uses this to begin startup only after executor spinning
+    starts, rather than doing ROS work during node construction.
     """
     timer: Timer
 
@@ -127,20 +75,12 @@ def create_one_shot_timer(
         node.destroy_timer(timer)
         await callback()
 
-    type_forced_cb = cast(
-        Callable[..., Any],
-        wrapped_callback,
-    )
-
-    if callback_group is None:
-        callback_group = cb_group
-
+    callback_for_timer = cast(Callable[..., Any], wrapped_callback)
     timer = node.create_timer(
         delay,
-        type_forced_cb,
-        callback_group,
+        callback_for_timer,
+        callback_group or _DEFAULT_CALLBACK_GROUP,
     )
-
     return timer
 
 
@@ -150,42 +90,35 @@ async def wait_future(
     timeout: float,
     callback_group: CallbackGroup | None = None,
 ) -> T | None:
-    """
-    Await a ROS 2 Future with a timeout.
+    """Await a ROS future without blocking the executor thread.
 
-    Returns the future result if it completes before the timeout,
-    otherwise returns None.
-
-    The input future is not cancelled.
+    Return ``None`` if the timeout fires first. The original future is not
+    cancelled, because a late response may still be useful to its ROS client.
     """
     if timeout <= 0:
         raise ValueError("timeout must be positive")
 
     result_future: Future[T | None] = Future()
 
-    def _complete(source: Future[T]) -> None:
+    def complete(source: Future[T]) -> None:
         if result_future.done():
             return
-
         exception = source.exception()
-
         if exception is not None:
             result_future.set_exception(exception)
         else:
             result_future.set_result(source.result())
 
-    def _timeout() -> None:
+    def on_timeout() -> None:
         if not result_future.done():
             result_future.set_result(None)
 
-    future.add_done_callback(_complete)
-
+    future.add_done_callback(complete)
     timer = node.create_timer(
         timeout,
-        _timeout,
-        callback_group=callback_group or cb_group,
+        on_timeout,
+        callback_group=callback_group or _DEFAULT_CALLBACK_GROUP,
     )
-
     try:
         return await result_future
     finally:
@@ -197,55 +130,95 @@ async def wait_until(
     predicate: Callable[[], bool],
     timeout: float,
     poll_interval: float = 0.05,
-    callback_group: CallbackGroup | None = None,
 ) -> bool:
-    """Poll a synchronous predicate with a ROS timer-backed async loop."""
+    """Poll a status predicate using ROS timers rather than blocking sleeps.
+
+    Bond formation is asynchronous, so the supervisor uses this helper to wait
+    for bond callbacks while the executor continues processing ROS messages.
+    """
     if timeout < 0:
         raise ValueError("timeout must not be negative")
+    if poll_interval <= 0:
+        raise ValueError("poll_interval must be positive")
+
     elapsed = 0.0
     while elapsed < timeout:
         if predicate():
             return True
-        await asleep(node, min(poll_interval, timeout - elapsed))
-        elapsed += poll_interval
+        interval = min(poll_interval, timeout - elapsed)
+        await asleep(node, interval)
+        elapsed += interval
     return predicate()
 
 
 async def run_parallel(
     node: Node,
     operations: Sequence[Callable[[], Awaitable[T]]],
-    timeout: float,
+    timeout: float | Sequence[float],
 ) -> tuple[T | None, ...]:
-    """Run async operations concurrently, timing out each operation equally."""
+    """Run operations concurrently with a timeout limit for each operation.
+
+    ``timeout`` may be shared by all operations or contain one duration per
+    operation. All timeout waiters start together, so result ordering does not
+    lengthen a later operation's timeout. Results preserve input order; an
+    operation that times out yields ``None`` and is not cancelled.
+    """
+    if not operations:
+        return ()
+
+    if isinstance(timeout, (int, float)):
+        timeouts = [float(timeout)] * len(operations)
+    else:
+        timeouts = [float(value) for value in timeout]
+        if len(timeouts) != len(operations):
+            raise ValueError("timeout count must match operation count")
+    if any(value <= 0 for value in timeouts):
+        raise ValueError("timeouts must be positive")
+
     executor = node.executor
     if executor is None:
-        raise RuntimeError("No executor provided")
+        raise RuntimeError("No executor provided.")
 
-    futures = [executor.create_task(operation()) for operation in operations]
-    return tuple(
-        await wait_future(node, future, timeout)
-        for future in futures
-    )
+    operation_futures = [
+        _schedule(executor, operation())
+        for operation in operations
+    ]
+    waiters = [
+        _schedule(executor, wait_future(node, future, limit))
+        for future, limit in zip(operation_futures, timeouts)
+    ]
+    return tuple([await waiter for waiter in waiters])
 
 
 class BetterAsyncNode(Node):
-    """
-    A Node subclass providing convenient async utilities.
+    """ROS node with executor-aware helpers for async supervisor workflows.
+
+    These methods keep timers and concurrent service operations attached to
+    the node that owns the corresponding ROS clients and publishers.
     """
 
     async def asleep(self, seconds: float) -> None:
+        """Wait for a timer interval without blocking the executor."""
         await asleep(self, seconds)
+
+    def create_async_task(
+        self,
+        awaitable: Awaitable[T],
+        executor: Executor | None = None,
+    ) -> Future[T]:
+        """Schedule one awaitable on this node's executor."""
+        selected_executor = executor or self.executor
+        if selected_executor is None:
+            raise RuntimeError("No executor provided and node has no executor.")
+        return _schedule(selected_executor, awaitable)
 
     async def agather(
         self,
         *coroutines: Awaitable[T],
         executor: Executor | None = None,
     ) -> tuple[T, ...]:
-        return await agather(
-            self,
-            *coroutines,
-            executor=executor,
-        )
+        """Schedule and await several coroutines concurrently."""
+        return await agather(self, *coroutines, executor=executor)
 
     def create_one_shot_timer(
         self,
@@ -253,12 +226,8 @@ class BetterAsyncNode(Node):
         callback: Callable[[], Awaitable[Any]],
         callback_group: CallbackGroup | None = None,
     ) -> Timer:
-        return create_one_shot_timer(
-            self,
-            delay,
-            callback,
-            callback_group,
-        )
+        """Schedule an async callback for one execution after ``delay``."""
+        return create_one_shot_timer(self, delay, callback, callback_group)
 
     async def wait_future(
         self,
@@ -266,31 +235,22 @@ class BetterAsyncNode(Node):
         timeout: float,
         callback_group: CallbackGroup | None = None,
     ) -> T | None:
-        return await wait_future(
-            self,
-            future,
-            timeout,
-            callback_group,
-        )
+        """Await a ROS future, returning ``None`` if its timeout expires."""
+        return await wait_future(self, future, timeout, callback_group)
 
     async def wait_until(
         self,
         predicate: Callable[[], bool],
         timeout: float,
         poll_interval: float = 0.05,
-        callback_group: CallbackGroup | None = None,
     ) -> bool:
-        return await wait_until(
-            self,
-            predicate,
-            timeout,
-            poll_interval,
-            callback_group,
-        )
+        """Wait asynchronously until a status predicate succeeds or times out."""
+        return await wait_until(self, predicate, timeout, poll_interval)
 
     async def run_parallel(
         self,
         operations: Sequence[Callable[[], Awaitable[T]]],
-        timeout: float,
+        timeout: float | Sequence[float],
     ) -> tuple[T | None, ...]:
+        """Run executor-managed operations concurrently with timeout limits."""
         return await run_parallel(self, operations, timeout)
