@@ -2,25 +2,44 @@
 
 from __future__ import annotations
 
+import json
 import signal
 import threading
 from collections.abc import Awaitable, Callable
-from pathlib import Path
+from dataclasses import dataclass, field
 
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
+from rclpy.guard_condition import GuardCondition
 
 from lifecycle_msgs.msg import State, Transition
 from system_alerts import Alert, AlertListener, AlertPublisher, Event, JsonDict, Level
 from system_commons import alert_codes as ac
 
-from ament_index_python.packages import get_package_share_directory
-
 from .bond_manager import BondManager
 from .lifecycle_sup_utility import LifecycleNodeSupervisor
-from .node_config import ManagedNodeConfig, NodeType, load_node_config
+from .node_config import ManagedNodeConfig, NodeType, parse_node_config
 from .ros_async_utils import BetterAsyncNode, run_parallel, wait_until
+
+
+SHUTDOWN_TRIGGER_ALERTS: frozenset[str] = frozenset(
+    {
+        ac.CORE_BOND_LOST,
+        ac.CORE_PROCESS_CRASH,
+        ac.HARDWARE_CONTROLLER_FATAL,
+    }
+)
+
+
+@dataclass(slots=True)
+class ShutdownState:
+    """One-shot shutdown latch shared by signals, alerts, and bond callbacks."""
+
+    initiated: bool = False
+    pending: bool = False
+    reason: str = ""
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 class Supervisor(BetterAsyncNode):
@@ -37,15 +56,15 @@ class Supervisor(BetterAsyncNode):
         super().__init__("supervisor")
 
         self.reentrant_group = ReentrantCallbackGroup()
-        self.shutdown_lock = threading.Lock()
-        self.shutdown_started = False
-        self.shutdown_reason = ""
-        self._shutdown_requested = False
+        self.shutdown_state = ShutdownState()
 
-        # The installed table is the source of truth for bond and lifecycle policy.
-        package_share = Path(get_package_share_directory("orchestration"))
-        config_path = package_share / "config" / "nodes.yaml"
-        self.node_configs = load_node_config(config_path)
+        # Launch resolves the package share, reads the YAML, and passes its
+        # validated node table as a ROS parameter.
+        self.declare_parameter("managed_nodes_json", "")
+        managed_nodes_json = self.get_parameter("managed_nodes_json").value
+        if not isinstance(managed_nodes_json, str) or not managed_nodes_json:
+            raise ValueError("Launch must provide the 'managed_nodes_json' parameter")
+        self.node_configs = parse_node_config(json.loads(managed_nodes_json))
         self.lifecycle_sups = {
             name: LifecycleNodeSupervisor(self, config.ros_name)
             for name, config in self.node_configs.items()
@@ -55,6 +74,11 @@ class Supervisor(BetterAsyncNode):
         self.alert_publisher = AlertPublisher(self)
         self.alert_listener = AlertListener(self, self.on_system_alert)
 
+        # The guard wakes the executor immediately instead of polling a flag.
+        self.shutdown_guard: GuardCondition = self.create_guard_condition(
+            self.on_shutdown_guard_triggered,
+            callback_group=self.reentrant_group,
+        )
         self.bonds = BondManager(
             self,
             self.node_configs,
@@ -62,12 +86,6 @@ class Supervisor(BetterAsyncNode):
             on_broken=self.on_bond_broken,
         )
 
-        # Signal handlers only set a flag; shutdown work runs from this ROS timer.
-        self.create_timer(
-            0.1,
-            self.poll_shutdown_request,
-            callback_group=self.reentrant_group,
-        )
         self.create_one_shot_timer(
             0.0,
             self.entrypoint,
@@ -76,10 +94,10 @@ class Supervisor(BetterAsyncNode):
         self.get_logger().info("Supervisor node instantiated.")
 
     def on_system_alert(self, event: Event, alert: Alert) -> None:
-        """Start teardown when another system component raises a fatal alert."""
+        """Start teardown only for fatal alerts listed in the shutdown policy."""
         if event not in (Event.RAISE, Event.UPDATE):
             return
-        if alert.level != Level.FATAL:
+        if alert.level != Level.FATAL or alert.id not in SHUTDOWN_TRIGGER_ALERTS:
             return
         self.get_logger().fatal(
             f"Fatal system alert received: id={alert.id}, message={alert.msg}"
@@ -136,17 +154,24 @@ class Supervisor(BetterAsyncNode):
         level: Level = Level.WARN,
         meta: JsonDict | None = None,
     ) -> None:
-        """Latch one shutdown request and publish its persistent system alert.
+        """Latch one request, publish its alert, and wake the ROS executor."""
+        if not self._accept_shutdown_request(reason, level, meta):
+            return
+        self.shutdown_guard.trigger()
 
-        The callback does not perform lifecycle service calls itself. The
-        executor timer observes the latched request and schedules teardown.
-        """
-        with self.shutdown_lock:
-            if self.shutdown_started or self._shutdown_requested:
-                return
-            self.shutdown_started = True
-            self._shutdown_requested = True
-            self.shutdown_reason = reason
+    def _accept_shutdown_request(
+        self,
+        reason: str,
+        level: Level,
+        meta: JsonDict | None,
+    ) -> bool:
+        """Record and publish the first shutdown cause; return if newly accepted."""
+        with self.shutdown_state.lock:
+            if self.shutdown_state.initiated:
+                return False
+            self.shutdown_state.initiated = True
+            self.shutdown_state.pending = True
+            self.shutdown_state.reason = reason
 
         alert_meta: JsonDict = {"reason": reason}
         alert_meta.update(meta or {})
@@ -160,20 +185,34 @@ class Supervisor(BetterAsyncNode):
             )
         )
         self.get_logger().warning(f"Graceful shutdown requested: {reason}")
+        return True
 
-    def poll_shutdown_request(self) -> None:
-        """Move a latched signal/bond/alert request onto the ROS executor."""
-        if not self._shutdown_requested:
-            return
-        if self.executor is None:
-            return
-        self._shutdown_requested = False
-        self.create_async_task(self.shutdown_system())
+    def on_shutdown_guard_triggered(self) -> None:
+        """Schedule graceful teardown or convert a signal wakeup into a request.
+
+        SIGINT triggers the guard directly because Python signal handlers must
+        not make ROS service calls or publish alerts. Normal requests set the
+        pending flag before triggering this callback.
+        """
+        with self.shutdown_state.lock:
+            should_accept_signal = not self.shutdown_state.initiated
+            should_start_shutdown = self.shutdown_state.pending
+            if should_start_shutdown:
+                self.shutdown_state.pending = False
+
+        if should_accept_signal:
+            self._accept_shutdown_request("SIGINT received", Level.WARN, None)
+            with self.shutdown_state.lock:
+                self.shutdown_state.pending = False
+            should_start_shutdown = True
+
+        if should_start_shutdown:
+            self.create_async_task(self.shutdown_system())
 
     async def entrypoint(self) -> None:
         """Run startup after the executor is active and shut down on core failure."""
         self.get_logger().info("Supervisor startup procedure entered.")
-        ok = await self.spinup_system()
+        ok = await self.startup_system()
         if not ok:
             self.request_graceful_shutdown(
                 "startup bond or lifecycle validation failed",
@@ -182,7 +221,7 @@ class Supervisor(BetterAsyncNode):
             return
         self.get_logger().info("Supervisor startup procedure completed.")
 
-    async def spinup_system(self) -> bool:
+    async def startup_system(self) -> bool:
         """Wait for bonds, then transition every configured lifecycle node active.
 
         Core failures abort startup. Non-core connectivity or activation
@@ -306,10 +345,10 @@ class Supervisor(BetterAsyncNode):
 
     async def shutdown_system(self) -> None:
         """Request lifecycle shutdown concurrently, then stop ROS and bonds."""
-        if not self.shutdown_started:
+        if not self.shutdown_state.initiated:
             return
         self.get_logger().warning(
-            f"System graceful shutdown initiated: {self.shutdown_reason}"
+            f"System graceful shutdown initiated: {self.shutdown_state.reason}"
         )
 
         operations: list[Callable[[], Awaitable[bool]]] = []
@@ -344,8 +383,8 @@ class Supervisor(BetterAsyncNode):
 
 
 def _on_sigint(node: Supervisor) -> None:
-    """Translate SIGINT into a deferred request handled on the ROS executor."""
-    node.request_graceful_shutdown("SIGINT received", Level.WARN)
+    """Wake the executor so its guard callback can process SIGINT safely."""
+    node.shutdown_guard.trigger()
 
 
 def main(args: list[str] | None = None) -> None:

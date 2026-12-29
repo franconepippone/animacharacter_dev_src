@@ -65,8 +65,18 @@ def load_node_config(path: str | Path) -> dict[str, ManagedNodeConfig]:
     config_path = Path(path)
     with config_path.open("r", encoding="utf-8") as stream:
         document: Any = yaml.safe_load(stream)
+
+    return parse_node_config(document)
+
+
+def parse_node_config(document: Any) -> dict[str, ManagedNodeConfig]:
+    """Validate a parsed node-table document from YAML or a ROS parameter.
+
+    Launch reads the installed YAML once, then serializes this table into a
+    string parameter for the supervisor and child launch descriptions.
+    """
     if not isinstance(document, Mapping):
-        raise ValueError(f"Node configuration '{config_path}' must be a mapping")
+        raise ValueError("Node configuration must be a mapping")
 
     raw_nodes = document.get("nodes")
     if not isinstance(raw_nodes, Mapping):
@@ -80,6 +90,11 @@ def load_node_config(path: str | Path) -> dict[str, ManagedNodeConfig]:
             node_type = NodeType(str(raw.get("type", "NON_CORE")).upper())
         except ValueError as exc:
             raise ValueError(f"Invalid type for node '{key}'") from exc
+
+        respawn = raw.get("respawn", node_type == NodeType.NON_CORE)
+        if not isinstance(respawn, bool):
+            raise ValueError(f"respawn for node '{key}' must be a boolean")
+
         result[key] = ManagedNodeConfig(
             node_name=str(raw["node_name"]),
             ros_name=str(raw["ros_name"]),
@@ -90,7 +105,7 @@ def load_node_config(path: str | Path) -> dict[str, ManagedNodeConfig]:
             lifecycle_timeout=float(raw.get("lifecycle_timeout", 10.0)),
             lifecyclable=bool(raw.get("lifecyclable", True)),
             shutdown_timeout=float(raw.get("shutdown_timeout", 10.0)),
-            respawn=bool(raw.get("respawn", False)),
+            respawn=respawn,
             respawn_delay=float(raw.get("respawn_delay", 1.0)),
             respawn_max_retries=int(raw.get("respawn_max_retries", -1)),
         )

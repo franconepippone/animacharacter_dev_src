@@ -1,96 +1,97 @@
+import json
 import os
+from dataclasses import asdict
+
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription, RegisterEventHandler, EmitEvent, TimerAction, LogInfo
+from launch.actions import (
+    DeclareLaunchArgument,
+    EmitEvent,
+    IncludeLaunchDescription,
+    LogInfo,
+    RegisterEventHandler,
+    TimerAction,
+)
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch_ros.actions import Node
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from ament_index_python.packages import get_package_share_directory
 
-
-"""
-This is the primary entrypoint to the ros2 application. In here, all processes are configured and launched.
-
-This is the full launch graph, in launch order:
-
-main.launch
-    |-- Supervisor (Node)
-    |-- diagnostics.launch (Node)
-    |-- core.launch
-    |   |-- hardware manager (Node)
-    |   |-- session_manager.launch
-    |   |   |-- manager (Node)
-    |   |   |-- connection server (Node + fastapi)
-    |-- monitor.launch
-    |   |-- webUI (Node)
-    |   |-- status panel (Node)
-    |   |-- (other...)
-    |-- (other...)
-
-Here we launch the Supervisor Node, and all the other subsystems.
-
-
-"""
-
+from orchestration.node_config import load_node_config
 
 
 def generate_launch_description():
-    pkg_path = get_package_share_directory('orchestration')
+    """Resolve the node table once and pass it to supervisor and child launches."""
+    pkg_path = get_package_share_directory("orchestration")
+    node_config_path = os.path.join(pkg_path, "config", "nodes.yaml")
+    node_configs = load_node_config(node_config_path)
+    managed_nodes_json = json.dumps(
+        {"nodes": {name: asdict(config) for name, config in node_configs.items()}}
+    )
     
-    # 1. Supervisor: Il nodo che decide lo stato
     supervisor_node = Node(
-        package='orchestration',
-        executable='supervisor_node',
-        name='supervisor'
+        package="orchestration",
+        executable="supervisor_node",
+        name="supervisor",
+        parameters=[{"managed_nodes_json": managed_nodes_json}],
     )
 
-    SHUTDOWN_GUARD_TIME = 3.0 
-    # Supervisor watchdog: when supervisor crashes or exits, we shutdown everything
-    #   other than being a fail-safe, this is also the way normal system shutdown works. Supervisor death is
-    #   the only signal from which we shutdown the system. Supervisor can exit volountarily, to trigger a system shutdown
+    shutdown_guard_time = 3.0
     supervisor_die_handler = RegisterEventHandler(
         OnProcessExit(
             target_action=supervisor_node,
             on_exit=[
-                LogInfo(msg=f"Supervisor process exited, issuing a global shutdown in {SHUTDOWN_GUARD_TIME} seconds"),
-                TimerAction(
-                    period=SHUTDOWN_GUARD_TIME, # TODO wait 5 seconds?
-                    actions=[EmitEvent(event=Shutdown(reason='Supervisor exited'))]
+                LogInfo(
+                    msg=(
+                        "Supervisor process exited, issuing a global shutdown "
+                        f"in {shutdown_guard_time} seconds"
+                    )
                 ),
-                
+                TimerAction(
+                    period=shutdown_guard_time,
+                    actions=[EmitEvent(event=Shutdown(reason="Supervisor exited"))],
+                ),
             ]
         )
     )
 
-    
-    # ==================
-    # launch all other subsystems
-
-    # core (session manager + hardware manager)
     core_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(os.path.join(pkg_path, 'launch', 'core.launch.py'))
+        PythonLaunchDescriptionSource(
+            os.path.join(pkg_path, "launch", "core.launch.py")
+        ),
+        launch_arguments={"managed_nodes_json": managed_nodes_json}.items(),
     )
     
-    # monitor (webUI + control panel)
     monitor_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(os.path.join(pkg_path, 'launch', 'monitor.launch.py'))
+        PythonLaunchDescriptionSource(
+            os.path.join(pkg_path, "launch", "monitor.launch.py")
+        )
     )
 
-    dagnostics_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(os.path.join(pkg_path, 'launch', 'diagnostics.launch.py'))
+    diagnostics_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(pkg_path, "launch", "diagnostics.launch.py")
+        )
     )
 
     delayed_managed_nodes = TimerAction(
         period=3.0,
         actions=[
-            dagnostics_launch,
+            diagnostics_launch,
             core_launch,
             monitor_launch,
         ],
     )
 
-    return LaunchDescription([
-        supervisor_node,
-        delayed_managed_nodes,
-        supervisor_die_handler,
-    ])
+    return LaunchDescription(
+        [
+            DeclareLaunchArgument(
+                "managed_nodes_json",
+                default_value=managed_nodes_json,
+                description="Validated managed-node table loaded from nodes.yaml",
+            ),
+            supervisor_node,
+            delayed_managed_nodes,
+            supervisor_die_handler,
+        ]
+    )

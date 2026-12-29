@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping
 from typing import Any
@@ -14,6 +15,7 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
+from orchestration.node_config import parse_node_config
 
 
 def _launch_manager(context: Any) -> list[Any]:
@@ -24,11 +26,22 @@ def _launch_manager(context: Any) -> list[Any]:
     operation_timeout = float(
         LaunchConfiguration('controller_operation_timeout').perform(context)
     )
+    managed_nodes_json = LaunchConfiguration(
+        "managed_nodes_json"
+    ).perform(context)
 
     if strict_mode_arg not in {"true", "false"}:
         raise ValueError("strict_mode must be 'true' or 'false'")
     if operation_timeout < 0:
         raise ValueError('controller_operation_timeout cannot be negative')
+
+    node_configs = parse_node_config(json.loads(managed_nodes_json))
+    try:
+        hardware_manager_config = node_configs["hardware_manager"]
+    except KeyError as exc:
+        raise ValueError(
+            "Managed-node table must define 'hardware_manager'"
+        ) from exc
 
     with open(config_path, encoding="utf-8") as config_file:
         config: Any = yaml.safe_load(config_file)
@@ -60,6 +73,9 @@ def _launch_manager(context: Any) -> list[Any]:
         executable="hardware_mng",
         name="hardware_manager",
         output="screen",
+        respawn=hardware_manager_config.respawn,
+        respawn_delay=hardware_manager_config.respawn_delay,
+        respawn_max_retries=hardware_manager_config.respawn_max_retries,
         parameters=[
             {
                 "controller_paths": controller_paths,

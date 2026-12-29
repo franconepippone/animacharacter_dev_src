@@ -17,7 +17,9 @@ def generate_launch_description():
                 "session_manager.launch.py"
             ])
         ),
-        launch_arguments=None
+        launch_arguments={
+            "managed_nodes_json": LaunchConfiguration("managed_nodes_json"),
+        }.items(),
     )
     hardware_manager_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -41,6 +43,7 @@ def generate_launch_description():
             'controller_operation_timeout': LaunchConfiguration(
                 'controller_operation_timeout'
             ),
+            "managed_nodes_json": LaunchConfiguration("managed_nodes_json"),
         }.items(),
     )
 
